@@ -1025,6 +1025,7 @@ mod tests {
     use super::*;
     use crate::keys::{PublicSigningKey, SecretSigningKey};
     use crate::ram::RamStorage;
+    use futures::FutureExt;
 
     /// Records the owner every write and pointer update is sent under, and can be made
     /// to refuse them.
@@ -1040,10 +1041,9 @@ mod tests {
     struct ServerState {
         bulk_commits: BulkCommits,
         refuse_pointers: bool,
-        /// The batch of raw blocks to refuse, counting from 0.
+        /// The batch of raw blocks to refuse, counting from 0, while the others hang.
         refuse_batch: Option<usize>,
         batches_started: usize,
-        batches_finished: Vec<usize>,
         transactions_started: usize,
         transactions_closed: usize,
     }
@@ -1084,22 +1084,16 @@ mod tests {
         }
         async fn put_raw(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, s: Vec<Vec<u8>>, b: Vec<Vec<u8>>, tid: &TransactionId) -> Result<Vec<Cid>> {
             self.puts.lock().unwrap().push(owner.clone());
-            let (batch, refused) = {
+            let (batch, refuse_batch) = {
                 let mut state = self.state.lock().unwrap();
-                let batch = state.batches_started;
                 state.batches_started += 1;
-                (batch, state.refuse_batch == Some(batch))
+                (state.batches_started - 1, state.refuse_batch)
             };
-            // later batches finish before earlier ones, and a refused one before them all
-            let steps = if refused { 1 } else { 20usize.saturating_sub(batch) };
-            for _ in 0..steps {
-                tokio::task::yield_now().await;
+            match refuse_batch {
+                None => self.ram.put_raw(owner, writer, s, b, tid).await,
+                Some(refused) if refused == batch => Err(Error::RateLimited),
+                Some(_) => std::future::pending().await,
             }
-            self.state.lock().unwrap().batches_finished.push(batch);
-            if refused {
-                return Err(Error::RateLimited);
-            }
-            self.ram.put_raw(owner, writer, s, b, tid).await
         }
         async fn bulk_commit(&self, owner: &PublicKeyHash, commit: &bulk::BulkCommit) -> Result<Vec<Cid>> {
             match self.state.lock().unwrap().bulk_commits {
@@ -1216,12 +1210,8 @@ mod tests {
             let owner = &alice.public_key_hash;
             let cids = buffer_blocks(&net, &alice, batches * MAX_BLOCK_AUTHS, size).await;
 
-            assert_eq!(net.commit(owner).await, Err(Error::RateLimited));
-            // long enough for any batch still being written to finish
-            for _ in 0..100 {
-                tokio::task::yield_now().await;
-            }
-            assert_eq!(target.state.lock().unwrap().batches_finished, vec![2]);
+            // the batches in flight never finish, so this fails if it waits for them
+            assert_eq!(net.commit(owner).now_or_never(), Some(Err(Error::RateLimited)));
             assert!(target.state.lock().unwrap().batches_started < batches);
             assert_transactions_closed(&target);
 
@@ -1269,18 +1259,22 @@ mod tests {
         assert_transactions_closed(&target);
     }
 
-    /// The hashes of blocks written ahead of a commit are in the order of the blocks,
-    /// whichever batch finishes first.
+    /// Results are in the order of the batches, whichever finishes first.
     #[tokio::test]
-    async fn pre_written_hashes_are_in_order() {
-        let recording = Arc::new(Recording::default());
-        let target: Arc<dyn ContentAddressedStorage> = recording.clone();
-        let alice = signer(1);
-        let blocks: Vec<Vec<u8>> = (0..3 * MAX_BLOCK_AUTHS as u64).map(|i| i.to_be_bytes().to_vec()).collect();
-        let expected: Vec<Cid> = blocks.iter().map(|b| crate::hash_to_cid(b, true).unwrap()).collect();
-
-        let cids = pre_write(&target, &alice.public_key_hash, &alice, blocks, &TransactionId("t".into())).await.unwrap();
-        assert_eq!(recording.state.lock().unwrap().batches_finished, vec![2, 1, 0]);
-        assert_eq!(cids, expected);
+    async fn batch_results_are_in_order() {
+        let second_finished = tokio::sync::Notify::new();
+        let results = upload_batches(0..2, |batch| {
+            let second_finished = &second_finished;
+            async move {
+                if batch == 0 {
+                    second_finished.notified().await;
+                } else {
+                    second_finished.notify_one();
+                }
+                Ok(batch)
+            }
+        })
+        .await;
+        assert_eq!(results, Ok(vec![0, 1]));
     }
 }
