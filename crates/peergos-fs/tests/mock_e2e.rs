@@ -415,6 +415,34 @@ async fn duplicate_name_cut_and_paste_fails() {
     assert!(res.is_err(), "move onto existing name must fail");
 }
 
+/// Creating a directory must fail if a child already has that name, as replacing
+/// it would orphan everything under it (Java's `FileWrapper.mkdir`).
+#[tokio::test]
+async fn mkdir_over_existing_child_fails() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("docs").await.unwrap().upload("note.txt", b"keep me").await.unwrap();
+    home.upload("file.txt", b"me too").await.unwrap();
+
+    // "shared" is hidden: signup makes it to hold what we share with friends
+    for name in ["docs", "file.txt", "shared"] {
+        let before = home.child(name).await.unwrap().unwrap();
+        let res = home.mkdir(name).await;
+        let after = home.child(name).await.unwrap().unwrap();
+        assert!(after.capability() == before.capability(), "mkdir replaced {name}");
+        assert!(res.is_err(), "mkdir over {name} must fail");
+    }
+    let note = ctx.get_by_path("docs/note.txt").await.unwrap().expect("docs/note.txt must survive");
+    assert_eq!(note.read().await.unwrap(), b"keep me");
+
+    // a free name still works, as does asking for a directory that may exist
+    home.mkdir("new").await.unwrap();
+    home.get_or_mkdirs("docs/sub").await.unwrap();
+    assert!(ctx.get_by_path("docs/note.txt").await.unwrap().is_some());
+}
+
 /// Recursively delete a directory with children
 /// (Java's `UserTests.recursiveDelete`).
 #[tokio::test]
@@ -4283,7 +4311,7 @@ async fn stale_buffered_write_is_merged() {
     let server = MockServer::new();
     let (poster, store, mutable) = server.connect();
     let ctx = UserContext::sign_up("cc", "cpw", None, poster, store.clone(), mutable.clone()).await.unwrap();
-    let dir = ctx.get_home().await.unwrap().mkdir("shared").await.unwrap();
+    let dir = ctx.get_home().await.unwrap().mkdir("buffered").await.unwrap();
     let other = ctx.get_home().await.unwrap().mkdir("other").await.unwrap();
     let signer = peergos_fs::recover_signer(ctx.user().unwrap().home().unwrap(), store.clone(), mutable.as_ref()).await.unwrap();
     let owner = dir.capability().owner.clone();
@@ -4302,7 +4330,7 @@ async fn stale_buffered_write_is_merged() {
     assert!(server.request_count("peergos/v0/mutable/setPointer") > merges_before, "the fallback merged");
 
     assert_eq!(ctx.get_by_path("other/direct.txt").await.unwrap().unwrap().read().await.unwrap(), b"direct");
-    assert_eq!(ctx.get_by_path("shared/buffered.txt").await.unwrap().unwrap().read().await.unwrap(), b"from the buffer");
+    assert_eq!(ctx.get_by_path("buffered/buffered.txt").await.unwrap().unwrap().read().await.unwrap(), b"from the buffer");
 }
 
 /// Copying a folder writes its small files in batches, a directory update per
