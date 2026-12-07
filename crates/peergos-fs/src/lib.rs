@@ -1570,6 +1570,7 @@ pub async fn upload_file_hidden(
 /// Create an empty subdirectory inside a writable directory, returning its
 /// (writable) capability.
 /// Create an empty subdirectory `name` under `dir_cap` and return its capability.
+/// Fails if `dir_cap` already has a child with that name.
 pub async fn create_directory(
     dir_cap: &AbsoluteCapability,
     name: &str,
@@ -1625,6 +1626,18 @@ async fn create_directory_inner(
     )?;
 
     let mut ctx = begin_dir_write(dir_cap, entry_signer, mirror_bat, &store, mutable).await?;
+
+    // Adding the link would replace a child with this name, orphaning everything under
+    // it. This looks at the version our pointer update is a CAS on, so a child someone
+    // else adds in the meantime fails that instead.
+    let exists = collect_dir_chunks(dir_cap, &ctx, &store)
+        .await?
+        .iter()
+        .any(|(_, _, _, children)| children.iter().any(|c| c.name == name));
+    if exists {
+        store.close_transaction(&dir_cap.owner, &ctx.tid).await?;
+        return Err(Error::Protocol(format!("Child already exists with name: {name}")));
+    }
 
     // Build the (empty) subdirectory node: base block encrypted with its rBaseKey,
     // parent block with its parentKey.
