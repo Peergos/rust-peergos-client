@@ -5,6 +5,7 @@
 //! stored value is the writer's signature over the CBOR of the CAS pair; reading
 //! the target therefore requires the writer's public signing key to unwrap it.
 
+use crate::buffered::PausedCommits;
 use crate::error::{Error, Result};
 use crate::keys::{PublicKeyHash, SigningPrivateKeyAndPublicHash};
 use crate::poster::HttpPoster;
@@ -167,6 +168,16 @@ pub trait MutablePointers: Send + Sync {
         owner: &PublicKeyHash,
         writer: &PublicKeyHash,
     ) -> Result<Option<Vec<u8>>>;
+
+    /// Forget any cached pointer for a writer, as a bulk commit may have updated it
+    /// (`recordApplied`).
+    fn invalidate(&self, _owner: &PublicKeyHash, _writer: &PublicKeyHash) {}
+
+    /// If updates are buffered, stop them being committed until the result is dropped, so
+    /// that those made in the meantime are committed together.
+    fn pause_commits(&self) -> Option<PausedCommits> {
+        None
+    }
 
     /// Sign and submit a [`PointerUpdate`] as the given writer.
     async fn set_pointer_update(

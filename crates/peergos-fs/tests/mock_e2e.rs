@@ -6,6 +6,7 @@ use peergos_core::mutable::MutablePointers;
 use peergos_core::{ContentAddressedStorage, HttpPoster};
 use peergos_fs::UserContext;
 use peergos_mock_server::MockServer;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
 type Poster = Arc<dyn HttpPoster>;
@@ -4031,6 +4032,211 @@ async fn read_and_rewrite_4mib_chunk_file() {
     let f = ctx.get_by_path("b3.bin").await.unwrap().unwrap();
     assert_eq!(f.properties().chunk_size, peergos_fs::DEFAULT_CHUNK_SIZE, "a rewrite keeps the chunk size");
     assert_eq!(f.read().await.unwrap(), &data[..cut]);
+}
+
+// ---------------------------------------------------------------------------
+// Interrupted uploads
+// ---------------------------------------------------------------------------
+
+/// A connection that can drop at a chosen commit.
+struct DroppingPoster {
+    inner: Poster,
+    commits_left: AtomicI64,
+    /// Whether the commit reaches the server, so only the reply to it is lost.
+    reaches_server: AtomicBool,
+}
+
+// The commits of a two chunk upload: its transaction record, its two chunks, then the link
+// to it along with removing the record.
+const FIRST_CHUNK_COMMIT: i64 = 2;
+const UPLOAD_COMMITS: i64 = 4;
+
+impl DroppingPoster {
+    fn connect(server: &MockServer) -> (Arc<DroppingPoster>, Poster, Store, Mut) {
+        let connection = Arc::new(DroppingPoster {
+            inner: server.poster(),
+            commits_left: AtomicI64::new(0),
+            reaches_server: AtomicBool::new(false),
+        });
+        let poster: Poster = connection.clone();
+        let store: Store = Arc::new(peergos_core::HttpStorage::new(poster.clone(), true));
+        let mutable: Mut = Arc::new(peergos_core::mutable::HttpMutablePointers::new(poster.clone()));
+        (connection, poster, store, mutable)
+    }
+
+    /// Drop the connection at the `nth` commit from now.
+    fn drop_at(&self, nth: i64, reaches_server: bool) {
+        self.reaches_server.store(reaches_server, Ordering::SeqCst);
+        self.commits_left.store(nth, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpPoster for DroppingPoster {
+    async fn get(&self, url: &str) -> peergos_core::Result<Vec<u8>> {
+        self.inner.get(url).await
+    }
+    async fn post(&self, url: &str, payload: Vec<u8>, unzip: bool, timeout_ms: i32) -> peergos_core::Result<Vec<u8>> {
+        let is_commit = url.contains("mutable/setPointer") || url.contains("bulk/commit");
+        if is_commit && self.commits_left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if self.reaches_server.load(Ordering::SeqCst) {
+                self.inner.post(url, payload, unzip, timeout_ms).await?;
+            }
+            return Err(peergos_core::Error::Http("connection dropped".into()));
+        }
+        self.inner.post(url, payload, unzip, timeout_ms).await
+    }
+    async fn put(&self, url: &str, body: Vec<u8>, headers: Vec<(String, String)>) -> peergos_core::Result<Vec<u8>> {
+        self.inner.put(url, body, headers).await
+    }
+}
+
+fn test_data(len: u64) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// Wherever an upload is interrupted, uploading the file again completes it. The file and
+/// its transaction record never both exist, or it would look like a failed upload to clear.
+#[tokio::test]
+async fn interrupted_upload_can_be_completed() {
+    let data = test_data(peergos_fs::LEGACY_CHUNK_SIZE + 1000);
+    for nth in 1..=UPLOAD_COMMITS {
+        for reaches_server in [false, true] {
+            let case = format!("dropped at commit {nth}, which reached the server: {reaches_server}");
+            let server = MockServer::new();
+            let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+            let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+            let home = ctx.get_home().await.unwrap();
+
+            connection.drop_at(nth, reaches_server);
+            home.upload("a.bin", &data).await.expect_err(&case);
+            let file_exists = ctx.get_by_path("a.bin").await.unwrap().is_some();
+            let record_exists = !ctx.list_open_transactions().await.unwrap().is_empty();
+            assert!(!(file_exists && record_exists), "{case}");
+
+            let file = home.upload("a.bin", &data).await.expect(&case);
+            assert!(file.read().await.expect(&case) == data, "{case}");
+            assert!(ctx.list_open_transactions().await.unwrap().is_empty(), "{case}");
+        }
+    }
+
+    // that was every commit
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    connection.drop_at(UPLOAD_COMMITS + 1, false);
+    ctx.get_home().await.unwrap().upload("a.bin", &data).await.unwrap();
+}
+
+/// A resumed upload keeps the chunk size it was started with, e.g. by a newer client.
+#[tokio::test]
+async fn resumed_upload_keeps_its_chunk_size() {
+    use peergos_fs::hashtree::{chunk_hash, HashTree};
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let chunk_size = peergos_fs::DEFAULT_CHUNK_SIZE;
+    let data = test_data(2 * chunk_size + 1000);
+
+    connection.drop_at(FIRST_CHUNK_COMMIT, false);
+    home.upload("a.bin", &data).await.unwrap_err();
+    let mut txn = ctx.list_open_transactions().await.unwrap().remove(0);
+    assert_ne!(txn.props.chunk_size, chunk_size);
+    let hashes: Vec<Vec<u8>> =
+        data.chunks(chunk_size as usize).zip(0..).map(|(c, i)| chunk_hash(c, i, chunk_size, false)).collect();
+    let tree = HashTree::build(&hashes, chunk_size).unwrap();
+    txn.props.chunk_size = chunk_size;
+    txn.props.tree_hash = Some(tree.branch(0));
+    txn.hash = Some(tree);
+
+    let open = || Ok(std::io::Cursor::new(&data));
+    peergos_fs::resume_transaction(home.capability(), home.capability(), None, &txn, None, open, store.clone(), mutable.clone())
+        .await
+        .unwrap();
+    let file = ctx.get_by_path("a.bin").await.unwrap().unwrap();
+    assert_eq!(file.properties().chunk_size, chunk_size);
+    let at = chunk_size as usize + 10;
+    assert_eq!(file.read_section(at as u64, 100).await.unwrap(), &data[at..at + 100]);
+}
+
+/// An interrupted upload to a directory that has since got its own writer, as it does when
+/// write access to it is shared, starts again under that writer.
+#[tokio::test]
+async fn interrupted_upload_to_a_directory_with_a_new_writer() {
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let docs = home.mkdir("docs").await.unwrap();
+    let data = test_data(peergos_fs::LEGACY_CHUNK_SIZE + 1000);
+
+    connection.drop_at(UPLOAD_COMMITS, false);
+    docs.upload("a.bin", &data).await.unwrap_err();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "docs", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+
+    let ctx = login("alice", "apw", &poster, &store, &mutable).await;
+    let docs = ctx.get_by_path("docs").await.unwrap().unwrap();
+    let file = docs.upload("a.bin", &data).await.unwrap();
+    assert!(file.read().await.unwrap() == data);
+    assert_eq!(docs.children().await.unwrap().len(), 1);
+    assert!(ctx.list_open_transactions().await.unwrap().is_empty());
+}
+
+/// A large upload can go through a buffer that commits at every pointer update. The
+/// directory has its own writer, so linking to the file and removing its record update two.
+#[tokio::test]
+async fn large_upload_through_a_full_buffer() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("docs").await.unwrap();
+    let docs = peergos_fs::move_dir_to_own_writer(home.capability(), "docs", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    let data = test_data(peergos_fs::LEGACY_CHUNK_SIZE + 1000);
+
+    let net = peergos_core::BufferedNetwork::new(store, mutable, 1, 0);
+    let (store, mutable): (Store, Mut) = (net.storage(), net.pointers());
+    let open = || Ok(std::io::Cursor::new(&data));
+    peergos_fs::upload_file_with_transaction(
+        home.capability(), &docs, "docs/a.bin", "a.bin", data.len() as u64, None, None, None, open, store, mutable,
+    )
+    .await
+    .unwrap();
+    net.commit(&docs.owner).await.unwrap();
+
+    let file = ctx.get_by_path("docs/a.bin").await.unwrap().unwrap();
+    assert!(file.read().await.unwrap() == data);
+    assert!(ctx.list_open_transactions().await.unwrap().is_empty());
+}
+
+/// A context that caches pointers sees a folder upload, which ends in a bulk commit.
+#[tokio::test]
+async fn session_caches_see_a_folder_upload() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await.with_session_caches();
+    let files = vec![peergos_fs::FileUpload::from_bytes("a.txt", b"hello".to_vec())];
+    let folder = peergos_fs::FolderUpload { rel_path: vec![], files };
+
+    ctx.get_home().await.unwrap().upload_subtree(vec![folder]).await.unwrap();
+    assert!(ctx.get_by_path("a.txt").await.unwrap().is_some());
+}
+
+/// A context that caches pointers sees a large upload, which ends in a bulk commit.
+#[tokio::test]
+async fn session_caches_see_a_large_upload() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await.with_session_caches();
+    let data = test_data(peergos_fs::LEGACY_CHUNK_SIZE + 1000);
+
+    let file = ctx.get_home().await.unwrap().upload("a.bin", &data).await.unwrap();
+    assert!(file.read().await.unwrap() == data);
 }
 
 /// A link over several items, each read-only or writable, that keeps its string as
