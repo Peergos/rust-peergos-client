@@ -9,6 +9,30 @@ use peergos_core::{hash_to_cid, Bat};
 use peergos_crypto::hash::sha256;
 use std::future::Future;
 
+/// Reading a file that has lost a chunk fails, rather than returning the part before it.
+#[tokio::test]
+async fn reading_a_file_with_a_missing_chunk_fails() {
+    let (poster, store, mutable) = peergos_mock_server::MockServer::new().connect();
+    let ctx = crate::UserContext::sign_up("alice", "apw", None, poster, store.clone(), mutable.clone()).await.unwrap();
+    let home = ctx.get_home().await.unwrap();
+    let file = home.upload("a.bin", &vec![7; 2 * LEGACY_CHUNK_SIZE as usize + 1000]).await.unwrap();
+
+    // lose the second of its three chunks
+    let cap = file.capability();
+    let stream_secret = file.properties().stream_secret.as_ref().unwrap();
+    let (second, _) = crate::advance_map_key(stream_secret, &cap.map_key, &cap.bat, 1).unwrap();
+    let mut write = crate::begin_dir_write(home.capability(), None, None, &store, mutable.as_ref()).await.unwrap();
+    crate::champ_remove_entry(&mut write.champ, &write.signer, &second, &write.tid).await.unwrap();
+    crate::commit_dir_write(&write, home.capability(), &store, mutable.as_ref()).await.unwrap();
+
+    let not_found = peergos_core::Error::Protocol("chunk not found".into());
+    assert_eq!(file.read().await.map(|data| data.len()), Err(not_found.clone()));
+    assert_eq!(home.copy_child("a.bin", &home).await.unwrap_err(), not_found);
+    // reading a range only needs the chunks it covers
+    assert_eq!(file.read_section(LEGACY_CHUNK_SIZE - 10, 20).await, Err(not_found));
+    assert_eq!(file.read_section(2 * LEGACY_CHUNK_SIZE, 10).await, Ok(vec![7; 10]));
+}
+
 #[test]
 fn mimetype_detection() {
     use crate::mimetype::calculate_mime_type as m;

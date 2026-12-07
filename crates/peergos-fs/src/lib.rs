@@ -601,10 +601,9 @@ pub(crate) async fn read_file_to_cached(
             retrieve::calculate_next_map_key(stream_secret, &map_key, &bat)?;
         map_key = next_map_key;
         bat = next_bat;
-        node = match fetch_chunk_node_verified(cap, &root, &map_key, &bat, &store, cache).await? {
-            Some(n) => n,
-            None => break, // no further chunks written
-        };
+        node = fetch_chunk_node_verified(cap, &root, &map_key, &bat, &store, cache)
+            .await?
+            .ok_or_else(|| Error::Protocol("chunk not found".into()))?;
     }
     Ok(props)
 }
