@@ -525,7 +525,7 @@ impl FileWrapper {
                     self.signer.clone(),
                     self.mirror_bat.as_ref(),
                     self.store.clone(),
-                    self.mutable.as_ref(),
+                    self.mutable.clone(),
                 )
                 .await?;
             }
@@ -560,7 +560,7 @@ impl FileWrapper {
                     self.mirror_bat.as_ref(),
                     open,
                     self.store.clone(),
-                    self.mutable.as_ref(),
+                    self.mutable.clone(),
                 )
                 .await?;
             }

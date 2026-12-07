@@ -403,6 +403,18 @@ struct AutoCommit {
     safe: Arc<AtomicBool>,
 }
 
+/// Stops automatic commits until dropped. See [`MutablePointers::pause_commits`].
+pub struct PausedCommits {
+    safe: Arc<AtomicBool>,
+    was_safe: bool,
+}
+
+impl Drop for PausedCommits {
+    fn drop(&mut self) {
+        self.safe.store(self.was_safe, Ordering::SeqCst);
+    }
+}
+
 impl BufferedPointers {
     pub fn new(target: Arc<dyn MutablePointers>) -> BufferedPointers {
         BufferedPointers { target, updates: Mutex::new(Vec::new()), auto: None, generation: Default::default() }
@@ -573,6 +585,16 @@ impl MutablePointers for BufferedPointers {
         self.target.get_pointer(owner, writer).await
     }
 
+    fn invalidate(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) {
+        self.target.invalidate(owner, writer);
+    }
+
+    fn pause_commits(&self) -> Option<PausedCommits> {
+        let safe = self.auto.as_ref().map(|auto| auto.safe.clone()).unwrap_or_default();
+        let was_safe = safe.swap(false, Ordering::SeqCst);
+        Some(PausedCommits { safe, was_safe })
+    }
+
     /// Buffer the update instead of writing it (`BufferedPointers.addWrite`).
     /// Only **consecutive** writes to the same writer are condensed: if the LAST
     /// buffered entry is this writer, keep its `original` + `sequence` (the committed
@@ -628,7 +650,12 @@ async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_ow
     }
     for owner in owners {
         if !blocks.bulk_unsupported.lock().unwrap().contains(&owner) {
-            match bulk_commit_owner(blocks, pointers, &owner).await {
+            let result = bulk_commit_owner(blocks, pointers, &owner).await;
+            // even if it failed, as it may have landed and only the reply been lost
+            for w in pointers.writes_for(&owner) {
+                pointers.invalidate(&owner, &w.writer);
+            }
+            match result {
                 Ok(()) => {
                     pointers.drop_owner(&owner);
                     continue;

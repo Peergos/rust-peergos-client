@@ -3730,6 +3730,9 @@ where
     let signer = &txn.writer;
     let chunk_size = txn.props.chunk_size as usize;
     let n_chunks = txn.chunk_count() as usize;
+    if start_chunk == n_chunks {
+        return Ok(()); // only the link to the file is missing
+    }
     let size = txn.size as usize;
     let chunk_len = |i: usize| if i + 1 == n_chunks { size - i * chunk_size } else { chunk_size };
 
@@ -3791,6 +3794,7 @@ where
             txn.stream_secret.clone(),
             if i == 0 { txn.props.thumbnail.clone() } else { None },
         );
+        props.chunk_size = txn.props.chunk_size;
         if i % 1024 == 0 {
             props.tree_hash = match tree {
                 Some(t) => Some(t.branch(i as u64)),
@@ -3870,6 +3874,32 @@ async fn add_file_child_link(
     Ok(file_cap)
 }
 
+/// Link to an uploaded file from its directory, and remove its transaction record, in one
+/// commit (`atomicallyClearTransactionsAndAddToParent`). A record that outlived the link
+/// would make the file look like a failed upload, to be cleared.
+async fn finish_transaction(
+    home_cap: &AbsoluteCapability,
+    dir_cap: &AbsoluteCapability,
+    txn: &FileUploadTransaction,
+    mirror_bat: Option<&BatId>,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: Arc<dyn MutablePointers>,
+) -> Result<AbsoluteCapability> {
+    let Some(_paused) = mutable.pause_commits() else {
+        // not buffered yet
+        let net = BufferedNetwork::with_defaults(store, mutable);
+        let file_cap =
+            Box::pin(finish_transaction(home_cap, dir_cap, txn, mirror_bat, net.storage(), net.pointers())).await?;
+        net.commit(&txn.owner).await?;
+        return Ok(file_cap);
+    };
+    // The transaction's writer is the parent's writer, so it links the child too.
+    let file_cap =
+        add_file_child_link(dir_cap, Some(txn.writer.clone()), mirror_bat, txn, &store, mutable.as_ref()).await?;
+    close_transaction_record(home_cap, &txn.name, store, mutable.as_ref()).await?;
+    Ok(file_cap)
+}
+
 /// Upload a file into `dir_cap` **under a transaction**: a record is written to
 /// `.transactions` (under `home_cap`) first, chunks are committed incrementally,
 /// and the record is removed on success. If interrupted, the record + partial
@@ -3887,13 +3917,13 @@ pub async fn upload_file_with_transaction<R, F>(
     mirror_bat: Option<&BatId>,
     open: F,
     store: Arc<dyn ContentAddressedStorage>,
-    mutable: &dyn MutablePointers,
+    mutable: Arc<dyn MutablePointers>,
 ) -> Result<AbsoluteCapability>
 where
     R: std::io::Read,
     F: Fn() -> std::io::Result<R>,
 {
-    let signer = upload_signer(dir_cap, home_cap, &entry_signer, store.clone(), mutable).await?;
+    let signer = upload_signer(dir_cap, home_cap, &entry_signer, store.clone(), mutable.as_ref()).await?;
     let base_key = random_symmetric_key()?;
     let data_key = loop {
         let k = random_symmetric_key()?;
@@ -3932,19 +3962,21 @@ where
     // Auto-resume: if an interrupted upload of the same path is recorded and it has
     // the SAME content hash tree (same bytes), continue it from the first missing
     // chunk instead of restarting. A record with a different hash is a stale upload
-    // of different content at this path — clear it and start fresh.
+    // of different content at this path, and one with a different writer is from before
+    // the directory got a new one — clear it and start fresh.
     let txn_name = FileUploadTransaction::name_for_path(path)?;
-    if let Some(existing) = get_open_transaction(home_cap, &txn_name, store.clone(), mutable).await? {
-        if existing.size == size && existing.props.tree_hash == props.tree_hash {
-            let start = find_first_absent_chunk(&existing, &store, mutable).await? as usize;
+    if let Some(existing) = get_open_transaction(home_cap, &txn_name, store.clone(), mutable.as_ref()).await? {
+        if existing.size == size
+            && existing.props.tree_hash == props.tree_hash
+            && existing.writer.public_key_hash == dir_cap.writer
+        {
+            let start = find_first_absent_chunk(&existing, &store, mutable.as_ref()).await? as usize;
             // Pass the (already-computed) tree so a resumed multi-chunk upload still
             // sets every content hash-tree branch, not just chunk 0's.
-            upload_txn_chunks(dir_cap, &existing, Some(&tree), start, mirror_bat, &open, &store, mutable).await?;
-            let file_cap = add_file_child_link(dir_cap, Some(existing.writer.clone()), mirror_bat, &existing, &store, mutable).await?;
-            close_transaction_record(home_cap, &existing.name, store, mutable).await?;
-            return Ok(file_cap);
+            upload_txn_chunks(dir_cap, &existing, Some(&tree), start, mirror_bat, &open, &store, mutable.as_ref()).await?;
+            return finish_transaction(home_cap, dir_cap, &existing, mirror_bat, store, mutable).await;
         }
-        clear_transaction(home_cap, &existing, store.clone(), mutable).await?;
+        clear_transaction(home_cap, &existing, store.clone(), mutable.as_ref()).await?;
     }
 
     let txn = FileUploadTransaction {
@@ -3964,12 +3996,9 @@ where
         hash: Some(tree.clone()),
     };
 
-    open_transaction(home_cap, &txn, store.clone(), mutable).await?;
-    upload_txn_chunks(dir_cap, &txn, Some(&tree), 0, mirror_bat, &open, &store, mutable).await?;
-    // The transaction's writer is the parent's writer, so it links the child too.
-    let file_cap = add_file_child_link(dir_cap, Some(txn.writer.clone()), mirror_bat, &txn, &store, mutable).await?;
-    close_transaction_record(home_cap, &txn.name, store, mutable).await?;
-    Ok(file_cap)
+    open_transaction(home_cap, &txn, store.clone(), mutable.as_ref()).await?;
+    upload_txn_chunks(dir_cap, &txn, Some(&tree), 0, mirror_bat, &open, &store, mutable.as_ref()).await?;
+    finish_transaction(home_cap, dir_cap, &txn, mirror_bat, store, mutable).await
 }
 
 /// The standard user-facing upload. Routes exactly like Java's `uploadFilePart`
@@ -3991,14 +4020,14 @@ pub async fn upload_file_streaming_auto<R, F>(
     mirror_bat: Option<&BatId>,
     open: F,
     store: Arc<dyn ContentAddressedStorage>,
-    mutable: &dyn MutablePointers,
+    mutable: Arc<dyn MutablePointers>,
 ) -> Result<AbsoluteCapability>
 where
     R: std::io::Read,
     F: Fn() -> std::io::Result<R>,
 {
     if size <= retrieve::chunk_size_for_new_files() {
-        upload_file_streaming(dir_cap, name, size, thumbnail, entry_signer, mirror_bat, open, store, mutable).await
+        upload_file_streaming(dir_cap, name, size, thumbnail, entry_signer, mirror_bat, open, store, mutable.as_ref()).await
     } else {
         upload_file_with_transaction(
             home_cap, dir_cap, path, name, size, thumbnail, entry_signer, mirror_bat, open, store, mutable,
@@ -4020,7 +4049,7 @@ pub async fn upload_file_auto(
     entry_signer: Option<SigningPrivateKeyAndPublicHash>,
     mirror_bat: Option<&BatId>,
     store: Arc<dyn ContentAddressedStorage>,
-    mutable: &dyn MutablePointers,
+    mutable: Arc<dyn MutablePointers>,
 ) -> Result<AbsoluteCapability> {
     upload_file_streaming_auto(
         home_cap,
@@ -4389,7 +4418,7 @@ pub async fn upload_subtree(
                     mirror_bat,
                     move || open(),
                     bstore.clone(),
-                    bmutable.as_ref(),
+                    bmutable.clone(),
                 )
                 .await?;
             } else {
@@ -4668,14 +4697,17 @@ pub async fn resume_transaction<R, F>(
     mirror_bat: Option<&BatId>,
     open: F,
     store: Arc<dyn ContentAddressedStorage>,
-    mutable: &dyn MutablePointers,
+    mutable: Arc<dyn MutablePointers>,
 ) -> Result<AbsoluteCapability>
 where
     R: std::io::Read,
     F: Fn() -> std::io::Result<R>,
 {
     let _ = &entry_signer; // the transaction records the parent's writer directly
-    let start = find_first_absent_chunk(txn, &store, mutable).await? as usize;
+    if txn.writer.public_key_hash != dir_cap.writer {
+        return Err(Error::Protocol("can't resume an upload to a directory which has a new writer".into()));
+    }
+    let start = find_first_absent_chunk(txn, &store, mutable.as_ref()).await? as usize;
     // Chunk 0's hash-tree branch is the whole tree for files up to 1024 chunks. For
     // larger files every branch is needed: take the full tree from the record, or
     // for a record that predates carrying it, recompute it from the source.
@@ -4696,10 +4728,8 @@ where
     } else {
         None
     };
-    upload_txn_chunks(dir_cap, txn, tree.as_ref(), start, mirror_bat, &open, &store, mutable).await?;
-    let file_cap = add_file_child_link(dir_cap, Some(txn.writer.clone()), mirror_bat, txn, &store, mutable).await?;
-    close_transaction_record(home_cap, &txn.name, store, mutable).await?;
-    Ok(file_cap)
+    upload_txn_chunks(dir_cap, txn, tree.as_ref(), start, mirror_bat, &open, &store, mutable.as_ref()).await?;
+    finish_transaction(home_cap, dir_cap, txn, mirror_bat, store, mutable).await
 }
 
 /// Clean up a failed upload (`Transaction.clear`): delete its partial chunks from
