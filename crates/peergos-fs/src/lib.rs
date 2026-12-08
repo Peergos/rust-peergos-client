@@ -738,6 +738,8 @@ pub struct DirEntry {
     /// `Some` when the parent recorded the child's type; otherwise unknown
     /// without fetching the child's metadata.
     pub is_dir: Option<bool>,
+    /// The MIME type the child had when it was added to the parent, which may have
+    /// changed since. Its own properties have the current one.
     pub mime_type: Option<String>,
     /// The absolute read capability for this child.
     pub cap: AbsoluteCapability,
@@ -1287,7 +1289,9 @@ where
 /// Stream a file of `size` bytes into a writable directory, holding at most one
 /// chunk in memory. `open` yields a fresh reader over the same content and
 /// is called twice: once to compute the content hash tree, once to encrypt and
-/// upload. The thumbnail (if any) goes on chunk 0.
+/// upload. The thumbnail (if any) goes on chunk 0. If the new contents fit in one chunk,
+/// an existing file is rewritten, so that whoever it is shared with gets them; otherwise,
+/// it is replaced with a new file.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_file_streaming<R, F>(
     dir_cap: &AbsoluteCapability,
@@ -1401,6 +1405,18 @@ where
 
     // Pass 2: open the directory transaction, then stream-encrypt + upload chunks.
     let mut ctx = begin_dir_write(dir_cap, entry_signer, mirror_bat, &store, mutable).await?;
+    if n_chunks == 1 {
+        let content = &buf[..size as usize];
+        let props = NewProperties {
+            mime_type: &mime_type,
+            thumbnail: thumbnail.clone(),
+            is_hidden: hidden,
+            modified_millis: None,
+        };
+        if let Some(file) = replace_file(&mut ctx, dir_cap, name, content, props, &store, mutable).await? {
+            return Ok(file);
+        }
+    }
     let to_parent = RelCap {
         writer: None,
         map_key: dir_cap.map_key.clone(),
@@ -2233,9 +2249,10 @@ fn node_bats_opt(bat: Option<&Bat>, mirror_bat: Option<&BatId>) -> Result<Vec<Cb
 
 /// Write every chunk node for a file holding `content`, encrypting fragments and
 /// nodes into `store` under `signer`, and return `(map_key, node_cid)` per chunk.
-/// Chunk map-keys/BATs derive from `first_map_key`/`first_bat` via `stream_secret`;
+/// Chunk map-keys/BATs derive from `first_map_key`/`first_bat` via the stream secret;
 /// `writer_link` (if any) is embedded in chunk 0's base block for own-writer files.
-/// Shared by full-file rewrite ([`rewrite_file_content`]) and own-writer relocation.
+/// The file's size and hash are those of `content`, its other properties `props`.
+/// Shared by full-file rewrite ([`rewrite_file_content`]) and batched uploads.
 #[allow(clippy::too_many_arguments)]
 async fn write_file_chunks(
     owner: &PublicKeyHash,
@@ -2244,21 +2261,16 @@ async fn write_file_chunks(
     first_bat: &Option<Bat>,
     r_base_key: &SymmetricKey,
     data_key: &SymmetricKey,
-    stream_secret: &[u8],
-    chunk_size: u64,
     to_parent: &RelCap,
     writer_link: Option<&CborObject>,
-    name: &str,
-    mime: &str,
-    created: i64,
-    modified_millis: Option<i64>,
-    thumbnail: &Option<(String, Vec<u8>)>,
+    props: &FileProperties,
     mirror_bat: Option<&BatId>,
     content: &[u8],
     store: &Arc<dyn ContentAddressedStorage>,
     tid: &TransactionId,
 ) -> Result<Vec<(Vec<u8>, Cid)>> {
-    let chunk_size = chunk_size as usize;
+    let stream_secret = stream_secret(props)?;
+    let chunk_size = props.chunk_size as usize;
     let n_chunks = if content.is_empty() { 1 } else { content.len().div_ceil(chunk_size) };
     let hashes: Vec<Vec<u8>> = (0..n_chunks)
         .map(|i| {
@@ -2289,22 +2301,13 @@ async fn write_file_chunks(
             }
         }
         let from_base = fb.put("n", next_chunk.to_cbor()).build();
-        let mut props = FileProperties::new_file(
-            name.to_string(),
-            mime.to_string(),
-            content.len() as u64,
-            created,
-            stream_secret.to_vec(),
-            if i == 0 { thumbnail.clone() } else { None },
-        );
-        if let Some(ms) = modified_millis {
-            props.set_modified_millis(ms);
-        }
-        props.chunk_size = chunk_size as u64;
-        if i % 1024 == 0 {
-            props.tree_hash = Some(tree.branch(i as u64));
-        }
-        let from_parent = CborObject::map().put("p", to_parent.to_cbor()).put("s", props.to_cbor()).build();
+        let chunk_props = FileProperties {
+            size: content.len() as u64,
+            thumbnail: if i == 0 { props.thumbnail.clone() } else { None },
+            tree_hash: (i % 1024 == 0).then(|| tree.branch(i as u64)),
+            ..props.clone()
+        };
+        let from_parent = CborObject::map().put("p", to_parent.to_cbor()).put("s", chunk_props.to_cbor()).build();
         let node = CryptreeNode::new(
             false,
             node_bats_opt(bat.as_ref(), mirror_bat)?,
@@ -2333,72 +2336,37 @@ pub async fn rewrite_file_content(
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<()> {
-    let (node, old_props) = retrieve_file_metadata(cap, store.clone(), mutable).await?;
-    if node.is_directory() {
-        return Err(Error::Protocol("cannot rewrite a directory".into()));
-    }
-    let r_base = &cap.r_base_key;
-    let base = node.base_block(r_base)?;
-    let data_key = node.get_data_key(r_base)?;
-    // revoked readers may hold a dirty key, so nothing new goes under it
-    let data_key = if data_key.is_dirty { random_symmetric_key()? } else { data_key };
-    let writer_link = base.signer.clone();
-    let to_parent = node.parent_link(r_base)?.ok_or_else(|| Error::Protocol("file has no parent link".into()))?;
-    let stream_secret = old_props
-        .stream_secret
-        .clone()
-        .ok_or_else(|| Error::Protocol("file without a stream secret".into()))?;
-    let old_n = chunk_count(old_props.size, old_props.chunk_size);
+    rewrite_file(cap, new_content, None, signer, mirror_bat, store, mutable).await
+}
 
+/// [`rewrite_file_content`], which can also change the file's properties.
+async fn rewrite_file(
+    cap: &AbsoluteCapability,
+    new_content: &[u8],
+    new_props: Option<NewProperties<'_>>,
+    signer: &SigningPrivateKeyAndPublicHash,
+    mirror_bat: Option<&BatId>,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<()> {
     let owner = &cap.owner;
     let pointer = mutable.get_pointer_target(owner, &cap.writer, store.as_ref()).await?;
     let wd_cid = pointer.updated.clone().ok_or_else(|| Error::Protocol("writer has no data".into()))?;
     let wd = store.get(owner, &wd_cid, None).await?.ok_or_else(|| Error::Protocol("writer data missing".into()))?;
     let tree_root = Cid::cast(wd.get("tree").and_then(|c| c.as_link()).ok_or_else(|| Error::Protocol("no champ tree".into()))?)?;
     let mut champ = ChampWrapper::create(owner.clone(), tree_root, None, store.clone(), identity_key_hasher()).await?;
-    let tid = store.start_transaction(owner).await?;
 
-    let new_chunks = write_file_chunks(
-        owner,
-        signer,
-        &cap.map_key,
-        &cap.bat,
-        r_base,
-        &data_key,
-        &stream_secret,
-        old_props.chunk_size,
-        &to_parent,
-        writer_link.as_ref(),
-        &old_props.name,
-        &old_props.mime_type,
-        old_props.created_epoch,
-        None,
-        &old_props.thumbnail,
-        mirror_bat,
-        new_content,
-        &store,
-        &tid,
-    )
-    .await?;
-    let new_n = new_chunks.len() as u64;
-    for (mk, cid) in &new_chunks {
-        let expected = champ.get(mk).await?;
-        champ.put(signer, mk, &expected, Some(CborObject::MerkleLink(cid.to_bytes())), &tid).await?;
+    // read from the version this updates, so that it fails if the file has changed since
+    let node = fetch_chunk_node(&champ, cap, &cap.map_key, &cap.bat, store.as_ref())
+        .await?
+        .ok_or_else(|| Error::Protocol("map key not found in tree".into()))?;
+    if node.is_directory() {
+        return Err(Error::Protocol("cannot rewrite a directory".into()));
     }
-    // Drop trailing chunks that the shorter new content no longer needs.
-    let mut mk = cap.map_key.clone();
-    let mut bat = cap.bat.clone();
-    for i in 0..old_n {
-        if i >= new_n {
-            let expected = champ.get(&mk).await?;
-            if expected.is_some() {
-                champ.remove(signer, &mk, &expected, &tid).await?;
-            }
-        }
-        let (nmk, nbat) = retrieve::calculate_next_map_key(&stream_secret, &mk, &bat)?;
-        mk = nmk;
-        bat = nbat;
-    }
+    let properties = node.get_properties(&cap.r_base_key)?;
+    let file = RetrievedCapability { cap: cap.clone(), node, properties };
+    let tid = store.start_transaction(owner).await?;
+    rewrite_chunks(&mut champ, &file, new_content, new_props, signer, mirror_bat, &store, &tid).await?;
 
     let new_wd = writer_data_with_tree(&wd, champ.root_hash())?;
     let new_wd_cid = put_block_signed(store.as_ref(), owner, signer, new_wd.to_bytes(), &tid).await?;
@@ -2410,9 +2378,174 @@ pub async fn rewrite_file_content(
     Ok(())
 }
 
-/// Overwrite a **single-chunk** file's content in place, keeping its capability
-/// (Java `FileWrapper.overwriteFile`): same owner/writer/map-key/keys, only the
-/// data + size change. Used by comment merging so a post's cap stays stable.
+/// Rewrite the chunks of `file`, which was read from `champ`, leaving it to be committed.
+#[allow(clippy::too_many_arguments)]
+async fn rewrite_chunks(
+    champ: &mut ChampWrapper,
+    file: &RetrievedCapability,
+    new_content: &[u8],
+    new_props: Option<NewProperties<'_>>,
+    signer: &SigningPrivateKeyAndPublicHash,
+    mirror_bat: Option<&BatId>,
+    store: &Arc<dyn ContentAddressedStorage>,
+    tid: &TransactionId,
+) -> Result<()> {
+    let RetrievedCapability { cap, node, properties: old_props } = file;
+    let r_base = &cap.r_base_key;
+    let base = node.base_block(r_base)?;
+    let data_key = node.get_data_key(r_base)?;
+    // revoked readers may hold a dirty key, so nothing new goes under it
+    let data_key = if data_key.is_dirty { random_symmetric_key()? } else { data_key };
+    let writer_link = base.signer.clone();
+    let to_parent = node.parent_link(r_base)?.ok_or_else(|| Error::Protocol("file has no parent link".into()))?;
+    let stream_secret = stream_secret(old_props)?;
+    let old_n = chunk_count(old_props.size, old_props.chunk_size);
+
+    let mut props = resized_props(old_props, new_content.len() as u64);
+    if let Some(new) = new_props {
+        props.mime_type = new.mime_type.to_string();
+        props.thumbnail = new.thumbnail;
+        props.is_hidden = new.is_hidden;
+        if let Some(ms) = new.modified_millis {
+            props.set_modified_millis(ms);
+        }
+    }
+    let new_chunks = write_file_chunks(
+        &cap.owner,
+        signer,
+        &cap.map_key,
+        &cap.bat,
+        r_base,
+        &data_key,
+        &to_parent,
+        writer_link.as_ref(),
+        &props,
+        mirror_bat,
+        new_content,
+        store,
+        tid,
+    )
+    .await?;
+    let new_n = new_chunks.len() as u64;
+    for (mk, cid) in &new_chunks {
+        let expected = champ.get(mk).await?;
+        champ.put(signer, mk, &expected, Some(CborObject::MerkleLink(cid.to_bytes())), tid).await?;
+    }
+    // Drop trailing chunks that the shorter new content no longer needs.
+    let mut mk = cap.map_key.clone();
+    let mut bat = cap.bat.clone();
+    for i in 0..old_n {
+        if i >= new_n {
+            let expected = champ.get(&mk).await?;
+            if expected.is_some() {
+                champ.remove(signer, &mk, &expected, tid).await?;
+            }
+        }
+        let (nmk, nbat) = retrieve::calculate_next_map_key(stream_secret, &mk, &bat)?;
+        mk = nmk;
+        bat = nbat;
+    }
+    Ok(())
+}
+
+fn stream_secret(props: &FileProperties) -> Result<&[u8]> {
+    props.stream_secret.as_deref().ok_or_else(|| Error::Protocol("file without a stream secret".into()))
+}
+
+/// The properties a file gets from another uploaded over it.
+struct NewProperties<'a> {
+    mime_type: &'a str,
+    thumbnail: Option<(String, Vec<u8>)>,
+    is_hidden: bool,
+    modified_millis: Option<i64>,
+}
+
+/// Replace the file `name` in the directory being written by rewriting it, so that whoever
+/// it is shared with gets the new contents and the old ones take no space, and commit that.
+/// Returns its capability, or `None` if there isn't one that can be rewritten.
+async fn replace_file(
+    ctx: &mut DirWriteContext,
+    dir_cap: &AbsoluteCapability,
+    name: &str,
+    content: &[u8],
+    new_props: NewProperties<'_>,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Option<AbsoluteCapability>> {
+    let Some(child) = children_by_name(ctx, dir_cap, store).await?.remove(name) else {
+        return Ok(None);
+    };
+    let Some(file) = rewritable_file(ctx, dir_cap, &child, content.len() as u64, store).await? else {
+        return Ok(None);
+    };
+    if file.properties.is_link {
+        store.close_transaction(&dir_cap.owner, &ctx.tid).await?;
+        let target = rewrite_linked_file(&file.cap, content, new_props, ctx.mirror_bat.as_ref(), store, mutable).await?;
+        return Ok(Some(target));
+    }
+    let mirror_bat = ctx.mirror_bat.as_ref();
+    rewrite_chunks(&mut ctx.champ, &file, content, Some(new_props), &ctx.signer, mirror_bat, store, &ctx.tid).await?;
+    commit_dir_write(ctx, dir_cap, store, mutable).await?;
+    Ok(Some(file.cap))
+}
+
+/// The children of the directory being written.
+async fn children_by_name(
+    ctx: &DirWriteContext,
+    dir_cap: &AbsoluteCapability,
+    store: &Arc<dyn ContentAddressedStorage>,
+) -> Result<std::collections::HashMap<String, NamedRelativeCapability>> {
+    let chunks = collect_dir_chunks(dir_cap, ctx, store).await?;
+    Ok(chunks.into_iter().flat_map(|(.., children)| children).map(|c| (c.name.clone(), c)).collect())
+}
+
+/// The file, or link node to one, that a file of `size` bytes is uploaded over, if it can
+/// be rewritten.
+async fn rewritable_file(
+    ctx: &DirWriteContext,
+    dir_cap: &AbsoluteCapability,
+    child: &NamedRelativeCapability,
+    size: u64,
+    store: &Arc<dyn ContentAddressedStorage>,
+) -> Result<Option<RetrievedCapability>> {
+    let cap = child.cap.to_absolute(dir_cap)?;
+    let Some(node) = fetch_chunk_node(&ctx.champ, &cap, &cap.map_key, &cap.bat, store.as_ref()).await? else {
+        return Ok(None);
+    };
+    let properties = node.get_properties(&cap.r_base_key)?;
+    if properties.is_directory {
+        return Err(Error::Protocol(format!("Cannot replace folder {} with a file", child.name)));
+    }
+    Ok(is_rewritable(&properties, size).then_some(RetrievedCapability { cap, node, properties }))
+}
+
+/// Whether a file of `size` bytes uploaded over this one rewrites it. Otherwise it is
+/// replaced with a new file, as it is too old to have a stream secret, or the new contents
+/// don't fit in one of its chunks.
+fn is_rewritable(props: &FileProperties, size: u64) -> bool {
+    !props.is_directory && props.stream_secret.is_some() && size <= props.chunk_size
+}
+
+/// Rewrite the file a link node points to, which has its own writer, and commit that.
+/// Returns its capability.
+async fn rewrite_linked_file(
+    link: &AbsoluteCapability,
+    content: &[u8],
+    new_props: NewProperties<'_>,
+    mirror_bat: Option<&BatId>,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<AbsoluteCapability> {
+    let target = list_directory(link, store.clone(), mutable).await?.into_iter().next();
+    let file = target.ok_or_else(|| Error::Protocol("link node has no target".into()))?.cap;
+    let signer = recover_signer(&file, store.clone(), mutable).await?;
+    rewrite_file(&file, content, Some(new_props), &signer, mirror_bat, store.clone(), mutable).await?;
+    Ok(file)
+}
+
+/// Overwrite a file's content in place, keeping its capability (Java
+/// `FileWrapper.overwriteFile`). See [`rewrite_file_content`], which this is. Used by
+/// comment merging so a post's cap stays stable.
 pub async fn overwrite_file(
     cap: &AbsoluteCapability,
     new_content: &[u8],
@@ -2421,7 +2554,6 @@ pub async fn overwrite_file(
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<()> {
-    // Now a thin wrapper over the any-size in-place rewrite.
     rewrite_file_content(cap, new_content, signer, mirror_bat, store, mutable).await
 }
 
@@ -4121,6 +4253,28 @@ impl FileUpload {
         self.hash = Some(hash);
         self
     }
+
+    /// The file's contents, and their MIME type.
+    fn read(&self) -> Result<(Vec<u8>, String)> {
+        let mut data = Vec::new();
+        (self.open)()
+            .map_err(|e| Error::Protocol(format!("open error: {e}")))?
+            .read_to_end(&mut data)
+            .map_err(|e| Error::Protocol(format!("read error: {e}")))?;
+        let header = &data[..data.len().min(mimetype::HEADER_BYTES_TO_IDENTIFY_MIME_TYPE)];
+        let mime_type = mimetype::calculate_mime_type(header, &self.name);
+        Ok((data, mime_type))
+    }
+
+    /// The properties an existing file gets if this is uploaded over it.
+    fn new_properties<'a>(&self, mime_type: &'a str) -> NewProperties<'a> {
+        NewProperties {
+            mime_type,
+            thumbnail: self.thumbnail.clone(),
+            is_hidden: false,
+            modified_millis: self.modified_millis,
+        }
+    }
 }
 
 /// A directory relative to the upload base and the files to place directly in it.
@@ -4336,16 +4490,20 @@ pub async fn upload_subtree(
         // Pre-load the directory's existing children ONCE, so we can skip files
         // whose content is unchanged without a per-file lookup (Java's fast path).
         let existing = list_directory(&dir_cap, bstore.clone(), bmutable.as_ref()).await?;
-        let existing_hash: std::collections::HashMap<String, hashtree::RootHash> = if existing.is_empty() {
-            std::collections::HashMap::new()
-        } else {
+        let mut existing_hash: std::collections::HashMap<String, hashtree::RootHash> = std::collections::HashMap::new();
+        let mut linked: std::collections::HashMap<String, RetrievedCapability> = std::collections::HashMap::new();
+        if !existing.is_empty() {
             let caps: Vec<_> = existing.iter().map(|e| e.cap.clone()).collect();
             let (retrieved, _) = retrieve_all_metadata(&caps, bstore.clone(), bmutable.as_ref()).await?;
-            retrieved
-                .into_iter()
-                .filter_map(|rc| rc.properties.tree_hash.map(|h| (rc.properties.name, h.root_hash)))
-                .collect()
-        };
+            for rc in retrieved {
+                if rc.properties.is_link {
+                    // its hash is only what its target's was when it was linked
+                    linked.insert(rc.properties.name.clone(), rc);
+                } else if let Some(h) = rc.properties.tree_hash {
+                    existing_hash.insert(rc.properties.name, h.root_hash);
+                }
+            }
+        }
 
         // Home-relative path of this folder (for transaction records of large files).
         let mut dir_path = base_path.trim_matches('/').to_string();
@@ -4393,6 +4551,12 @@ pub async fn upload_subtree(
                 )
                 .await?;
             } else {
+                // this has its own writer, so can't be in a batch
+                if let Some(link) = linked.get(&f.name).filter(|l| is_rewritable(&l.properties, f.size)) {
+                    let (data, mime) = f.read()?;
+                    rewrite_linked_file(&link.cap, &data, f.new_properties(&mime), mirror_bat, &bstore, bmutable.as_ref()).await?;
+                    continue;
+                }
                 batch_bytes += f.size;
                 batch.push(f);
                 if batch_bytes >= SUBTREE_PROGRESS_BATCH {
@@ -4413,8 +4577,9 @@ const SUBTREE_PROGRESS_BATCH: u64 = 10 * 1024 * 1024;
 
 /// Stage a batch of small (single-chunk) files into `dir_cap` and add all their
 /// child links in ONE dir write: write each file's chunk blocks + champ entries,
-/// then `finish_dir_write_multi` adds every link and commits once. Each file's data
-/// (≤ one 5 MiB chunk) is read from its lazy reader only while it is being staged.
+/// rewriting any file it is uploaded over, then `finish_dir_write_multi` adds every
+/// link and commits once. Each file's data (≤ one 5 MiB chunk) is read from its lazy
+/// reader only while it is being staged.
 async fn commit_small_batch(
     dir_cap: &AbsoluteCapability,
     signer: &SigningPrivateKeyAndPublicHash,
@@ -4428,15 +4593,19 @@ async fn commit_small_batch(
     }
     let owner = &dir_cap.owner;
     let mut ctx = begin_dir_write(dir_cap, Some(signer.clone()), mirror_bat, store, mutable).await?;
+    let existing = children_by_name(&ctx, dir_cap, store).await?;
     let epoch = now_epoch();
     let mut links = Vec::with_capacity(files.len());
     for f in files {
-        let mut data = Vec::new();
-        (f.open)()
-            .map_err(|e| Error::Protocol(format!("open error: {e}")))?
-            .read_to_end(&mut data)
-            .map_err(|e| Error::Protocol(format!("read error: {e}")))?;
-
+        let (data, mime) = f.read()?;
+        if let Some(child) = existing.get(&f.name) {
+            let file = rewritable_file(&ctx, dir_cap, child, data.len() as u64, store).await?;
+            if let Some(file) = file.filter(|e| !e.properties.is_link) {
+                let props = Some(f.new_properties(&mime));
+                rewrite_chunks(&mut ctx.champ, &file, &data, props, &ctx.signer, mirror_bat, store, &ctx.tid).await?;
+                continue;
+            }
+        }
         let file_r_base = random_symmetric_key()?;
         let file_data_key = loop {
             let k = random_symmetric_key()?;
@@ -4455,10 +4624,11 @@ async fn commit_small_batch(
             r_base_key: ctx.dir_parent_key.clone(),
             w_base_key_link: None,
         };
-        let mime = mimetype::calculate_mime_type(
-            &data[..data.len().min(mimetype::HEADER_BYTES_TO_IDENTIFY_MIME_TYPE)],
-            &f.name,
-        );
+        let mut props =
+            FileProperties::new_file(f.name.clone(), mime.clone(), data.len() as u64, epoch, stream_secret, f.thumbnail);
+        if let Some(ms) = f.modified_millis {
+            props.set_modified_millis(ms);
+        }
         // Writes the file's chunk nodes (content hash tree computed inside) and
         // returns their (map-key, cid); we champ-put each into this dir write.
         let chunks = write_file_chunks(
@@ -4468,15 +4638,9 @@ async fn commit_small_batch(
             &Some(first_bat.clone()),
             &file_r_base,
             &file_data_key,
-            &stream_secret,
-            retrieve::chunk_size_for_new_files(),
             &to_parent,
             None,
-            &f.name,
-            &mime,
-            epoch,
-            f.modified_millis,
-            &f.thumbnail,
+            &props,
             mirror_bat,
             &data,
             store,
