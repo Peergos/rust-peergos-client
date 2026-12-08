@@ -593,7 +593,23 @@ impl MutablePointers for BufferedPointers {
     }
 
     fn unbuffered(&self) -> Option<Arc<dyn MutablePointers>> {
-        self.is_empty().then(|| self.target.clone())
+        Some(self.target.clone())
+    }
+
+    fn rebase(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, committed: &PointerUpdate) -> bool {
+        let mut list = self.updates.lock().unwrap();
+        let mut updates: Vec<&mut WriterUpdate> = list.iter_mut().filter(|w| &w.owner == owner && &w.writer == writer).collect();
+        let Some(first) = updates.first_mut() else { return false };
+        // if not, another session's update came first, which these should conflict with
+        if first.update.original == committed.original {
+            first.update.original = committed.updated.clone();
+            let mut sequence = committed.sequence;
+            for w in updates {
+                sequence = PointerUpdate::increment(sequence);
+                w.update.sequence = sequence;
+            }
+        }
+        true
     }
 
     fn pause_commits(&self) -> Option<PausedCommits> {

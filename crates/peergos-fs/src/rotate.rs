@@ -89,10 +89,10 @@ impl<'a> Rotation<'a> {
         fetch_chunk_node(champ, cap, &cap.map_key, &cap.bat, self.store.as_ref()).await
     }
 
-    /// A new writer owned by `parent` (`initAndAuthoriseSigner`). This isn't buffered if it
-    /// doesn't have to be: a large commit is sent in several calls, and the server only
-    /// takes the early ones from writers it already knows. The writer starts out empty, so
-    /// if the rotation then fails, nothing has been lost.
+    /// A new writer owned by `parent` (`initAndAuthoriseSigner`). This is never buffered: a
+    /// large commit is sent in several calls, and the server only takes the early ones from
+    /// writers it already knows. The writer starts out empty, so if the rotation then fails,
+    /// nothing has been lost.
     pub(crate) async fn new_writer(&mut self, parent: &SigningPrivateKeyAndPublicHash) -> Result<SigningPrivateKeyAndPublicHash> {
         let unbuffered = self.store.unbuffered().zip(self.mutable.unbuffered());
         let (store, mutable) = match &unbuffered {
@@ -103,6 +103,13 @@ impl<'a> Rotation<'a> {
         let hash = put_signing_key(store.as_ref(), &self.owner, parent, &pair.public, &self.tid).await?;
         let signer = SigningPrivateKeyAndPublicHash::new(hash, pair.secret);
         writing_space::init_writer(&self.owner, parent, &signer, store, mutable, &self.tid).await?;
+        if unbuffered.is_some() {
+            let parent_hash = &parent.public_key_hash;
+            let committed = mutable.get_pointer_target(&self.owner, parent_hash, store.as_ref()).await?;
+            if self.mutable.rebase(&self.owner, parent_hash, &committed) {
+                writing_space::add_owned_writer(&self.owner, parent, &signer, self.store, self.mutable, &self.tid).await?;
+            }
+        }
         Ok(signer)
     }
 

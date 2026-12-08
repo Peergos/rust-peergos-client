@@ -179,10 +179,16 @@ pub trait MutablePointers: Send + Sync {
         None
     }
 
-    /// If updates are buffered, what they'll be committed to, unless any are waiting to be:
-    /// they could conflict with one made directly.
+    /// If updates are buffered, what they'll be committed to.
     fn unbuffered(&self) -> Option<Arc<dyn MutablePointers>> {
         None
+    }
+
+    /// If a writer has buffered updates, have them follow on from `committed`, an update that
+    /// was made [`unbuffered`](Self::unbuffered). Returns whether there are any, in which case
+    /// what `committed` changed also needs changing in them.
+    fn rebase(&self, _owner: &PublicKeyHash, _writer: &PublicKeyHash, _committed: &PointerUpdate) -> bool {
+        false
     }
 
     /// Sign and submit a [`PointerUpdate`] as the given writer.

@@ -4046,6 +4046,7 @@ struct DroppingPoster {
     reaches_server: AtomicBool,
     /// Whether every commit after it is dropped too.
     stays_down: AtomicBool,
+    reads_left: AtomicI64,
 }
 
 // The commits of a two chunk upload: its transaction record, its two chunks, then the link
@@ -4060,6 +4061,7 @@ impl DroppingPoster {
             commits_left: AtomicI64::new(0),
             reaches_server: AtomicBool::new(false),
             stays_down: AtomicBool::new(false),
+            reads_left: AtomicI64::new(0),
         });
         let poster: Poster = connection.clone();
         let store: Store = Arc::new(peergos_core::HttpStorage::new(poster.clone(), true));
@@ -4084,11 +4086,19 @@ impl DroppingPoster {
         self.stays_down.store(false, Ordering::SeqCst);
         self.commits_left.store(0, Ordering::SeqCst);
     }
+
+    /// Drop only the `nth` read from now. Returns whether there's one still to be dropped.
+    fn drop_read(&self, nth: i64) -> bool {
+        self.reads_left.swap(nth, Ordering::SeqCst) > 0
+    }
 }
 
 #[async_trait::async_trait]
 impl HttpPoster for DroppingPoster {
     async fn get(&self, url: &str) -> peergos_core::Result<Vec<u8>> {
+        if self.reads_left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            return Err(peergos_core::Error::Http("connection dropped".into()));
+        }
         self.inner.get(url).await
     }
     async fn post(&self, url: &str, payload: Vec<u8>, unzip: bool, timeout_ms: i32) -> peergos_core::Result<Vec<u8>> {
@@ -5056,6 +5066,114 @@ async fn interrupted_unshare_read_without_bulk_commits() {
 #[tokio::test]
 async fn interrupted_unshare_write_without_bulk_commits() {
     interrupt_unshare(peergos_fs::Access::Write, false).await;
+}
+
+/// Delete a link to two folders, or take one of them out of it, cutting the connection at
+/// each commit in turn until it succeeds. Trying again must work, and what the link gave
+/// access to must then be revoked.
+async fn interrupt_link_removal(access: peergos_fs::Access, delete: bool) {
+    use peergos_fs::Access;
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+
+    for (nth, reaches_server) in (1..30).flat_map(|nth| [(nth, false), (nth, true)]) {
+        let case = format!("cut at commit {nth}, which reached the server: {reaches_server}");
+        let [kept, removed] = ["kept", "removed"].map(|name| format!("{name}-{nth}-{reaches_server}"));
+        for name in [&kept, &removed] {
+            home.mkdir(name).await.unwrap().upload("a.txt", b"data").await.unwrap();
+        }
+        let paths = [kept.clone(), removed.clone()];
+        let writable = match access {
+            Access::Read => &paths[..0],
+            Access::Write => &paths[..],
+        };
+        let link = ctx.create_secret_link_to(&paths, writable, "", None, None).await.unwrap();
+        let given = ctx.get_by_path(&removed).await.unwrap().unwrap().capability().clone();
+        let remove = || async {
+            if delete {
+                ctx.delete_secret_link(&removed, link.label).await
+            } else {
+                let writable: Vec<String> = writable.iter().filter(|path| **path == kept).cloned().collect();
+                ctx.set_secret_link_members(&paths[..1], &writable, link.clone()).await.map(|_| ())
+            }
+        };
+
+        connection.cut_at(nth, reaches_server);
+        let succeeded = remove().await.is_ok();
+        connection.reconnect();
+        if !succeeded {
+            remove().await.expect(&case);
+        }
+
+        let file = ctx.get_by_path(&format!("{removed}/a.txt")).await.expect(&case).expect(&case);
+        assert_eq!(file.read().await.expect(&case), b"data", "{case}");
+        let read = peergos_fs::retrieve_file_metadata(&given, store.clone(), mutable.as_ref()).await;
+        assert!(read.is_err(), "{case}: access wasn't revoked");
+        let opened = peergos_fs::retrieve_secret_link_capabilities(&ctx.secret_link_string(&link).unwrap(), store.as_ref(), None).await;
+        if delete {
+            assert!(opened.is_err(), "{case}: the link still opens");
+        } else {
+            let caps = opened.expect(&case);
+            assert_eq!(caps.len(), 1, "{case}");
+            peergos_fs::retrieve_file_metadata(&caps[0], store.clone(), mutable.as_ref()).await.expect(&case);
+        }
+        if succeeded {
+            return;
+        }
+    }
+    panic!("it never succeeded");
+}
+
+#[tokio::test]
+async fn interrupted_link_deletion() {
+    interrupt_link_removal(peergos_fs::Access::Read, true).await;
+}
+
+#[tokio::test]
+async fn interrupted_writable_link_deletion() {
+    interrupt_link_removal(peergos_fs::Access::Write, true).await;
+}
+
+#[tokio::test]
+async fn interrupted_link_edit() {
+    interrupt_link_removal(peergos_fs::Access::Read, false).await;
+}
+
+#[tokio::test]
+async fn interrupted_writable_link_edit() {
+    interrupt_link_removal(peergos_fs::Access::Write, false).await;
+}
+
+/// Drop each read in turn while deleting a link. If it still succeeds, or once it's been
+/// tried again, what the link gave access to must be revoked.
+#[tokio::test]
+async fn link_deletion_with_a_failed_read() {
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    ctx.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    let paths = ["docs".to_string()];
+
+    for nth in 1..1000 {
+        let link = ctx.create_secret_link_to(&paths, &[], "", None, None).await.unwrap();
+        let given = ctx.get_by_path("docs").await.unwrap().unwrap().capability().clone();
+
+        connection.drop_read(nth);
+        let deleted = ctx.delete_secret_link("docs", link.label).await.is_ok();
+        let not_dropped = connection.drop_read(0);
+        if !deleted {
+            ctx.delete_secret_link("docs", link.label).await.unwrap_or_else(|e| panic!("read {nth}: {e}"));
+        }
+
+        let read = peergos_fs::retrieve_file_metadata(&given, store.clone(), mutable.as_ref()).await;
+        assert!(read.is_err(), "read {nth}: access wasn't revoked");
+        if not_dropped {
+            return;
+        }
+    }
+    panic!("it never stopped reading");
 }
 
 /// Deleting a writable link rotates the keys of what it gave access to, which must not be
