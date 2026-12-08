@@ -394,15 +394,17 @@ impl FileWrapper {
         crate::open_writer_root(&self.cap, &self.store, self.mutable.as_ref()).await.ok()
     }
 
-    /// After a mutation of this directory changed its writer's tree root, migrate
-    /// the shared cryptree cache forward (Java's `cache.update` at commit): unchanged
-    /// siblings stay warm, the touched `changed_keys` are dropped so they refetch.
+    /// After a mutation of this file or directory changed its writer's tree root,
+    /// migrate the shared cryptree cache forward (Java's `cache.update` at commit):
+    /// unchanged siblings stay warm, while the touched `changed_keys`, and all of a
+    /// directory's listing, are dropped so they refetch.
     async fn migrate_cache(&self, prior_root: Option<peergos_multiformats::Cid>, changed_keys: &[&[u8]]) {
         let Some(prior) = prior_root else { return };
         if let Ok(new) = crate::open_writer_root(&self.cap, &self.store, self.mutable.as_ref()).await {
             if new != prior {
                 let keys: Vec<Vec<u8>> = changed_keys.iter().map(|k| k.to_vec()).collect();
-                self.cache.migrate(&prior, &new, &keys);
+                let changed_dir = self.is_directory().then_some(&self.cap.r_base_key);
+                self.cache.migrate(&prior, &new, &keys, changed_dir);
             }
         }
     }
