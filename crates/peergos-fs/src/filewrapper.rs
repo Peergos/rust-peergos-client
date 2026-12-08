@@ -17,8 +17,9 @@ use crate::DirEntry;
 use peergos_core::error::{Error, Result};
 use peergos_core::auth::BatId;
 use peergos_core::keys::SigningPrivateKeyAndPublicHash;
-use peergos_core::mutable::MutablePointers;
+use peergos_core::mutable::{MutablePointers, PointerUpdate};
 use peergos_core::storage::ContentAddressedStorage;
+use peergos_multiformats::Cid;
 use std::sync::Arc;
 
 /// Join a home-relative directory path and a child name.
@@ -389,21 +390,30 @@ impl FileWrapper {
 
     // ---- mutation ----------------------------------------------------------
 
-    /// This directory's writer's current champ tree root (for cache migration).
-    async fn writer_root(&self) -> Option<peergos_multiformats::Cid> {
-        crate::open_writer_root(&self.cap, &self.store, self.mutable.as_ref()).await.ok()
+    /// This file or directory's writer's current champ tree root, and the pointer
+    /// update that committed it (for cache migration).
+    async fn writer_root(&self) -> Option<(Cid, PointerUpdate)> {
+        crate::open_writer_version(&self.cap, &self.store, self.mutable.as_ref()).await.ok()
     }
 
-    /// After a mutation of this directory changed its writer's tree root, migrate
-    /// the shared cryptree cache forward (Java's `cache.update` at commit): unchanged
-    /// siblings stay warm, the touched `changed_keys` are dropped so they refetch.
-    async fn migrate_cache(&self, prior_root: Option<peergos_multiformats::Cid>, changed_keys: &[&[u8]]) {
-        let Some(prior) = prior_root else { return };
-        if let Ok(new) = crate::open_writer_root(&self.cap, &self.store, self.mutable.as_ref()).await {
-            if new != prior {
-                let keys: Vec<Vec<u8>> = changed_keys.iter().map(|k| k.to_vec()).collect();
-                self.cache.migrate(&prior, &new, &keys);
-            }
+    /// After a mutation of this file or directory changed its writer's tree root,
+    /// migrate the shared cryptree cache forward (Java's `cache.update` at commit):
+    /// unchanged siblings stay warm, while the touched `changed_keys`, and all of a
+    /// directory's listing, are dropped so they refetch.
+    ///
+    /// Only a single commit since `prior` is sure to be the mutation's own, and only if
+    /// it changed something. Otherwise another session may have changed anything, so
+    /// the new root starts cold.
+    async fn migrate_cache(&self, prior: Option<(Cid, PointerUpdate)>, changed_keys: &[&[u8]]) {
+        if changed_keys.is_empty() {
+            return;
+        }
+        let Some((prior_root, prior)) = prior else { return };
+        let Some((new_root, new)) = self.writer_root().await else { return };
+        if new.original == prior.updated {
+            let keys: Vec<Vec<u8>> = changed_keys.iter().map(|k| k.to_vec()).collect();
+            let changed_dir = self.is_directory().then_some(&self.cap.r_base_key);
+            self.cache.migrate(&prior_root, &new_root, &keys, changed_dir);
         }
     }
 

@@ -405,21 +405,31 @@ pub(crate) async fn open_writer_root(
     store: &Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<Cid> {
+    Ok(open_writer_version(cap, store, mutable).await?.0)
+}
+
+/// [`open_writer_root`], along with the pointer update that committed it.
+pub(crate) async fn open_writer_version(
+    cap: &AbsoluteCapability,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<(Cid, PointerUpdate)> {
     let pointer = mutable
         .get_pointer_target(&cap.owner, &cap.writer, store.as_ref())
         .await?;
     let wd_cid = pointer
         .updated
+        .as_ref()
         .ok_or_else(|| Error::Protocol(format!("writing space {} has no pointer", cap.writer)))?;
     let wd_cbor = store
-        .get(&cap.owner, &wd_cid, None)
+        .get(&cap.owner, wd_cid, None)
         .await?
         .ok_or_else(|| Error::Protocol("writer data block missing".into()))?;
     let tree_root = wd_cbor
         .get("tree")
         .and_then(|c| c.as_link())
         .ok_or_else(|| Error::Protocol("writer data has no champ tree".into()))?;
-    Cid::cast(tree_root).map_err(Into::into)
+    Ok((Cid::cast(tree_root)?, pointer))
 }
 
 fn bat_with_id(bat: &Option<Bat>) -> Result<Option<BatWithId>> {
@@ -453,7 +463,7 @@ async fn fetch_chunk_node_verified(
         .get_champ_lookup(&cap.owner, root, std::slice::from_ref(&mirror), None)
         .await?;
     if blocks.is_empty() {
-        cache.put_absent(root, map_key);
+        cache.put_absent(root, map_key, &cap.r_base_key);
         return Ok(None);
     }
     let local = Arc::new(RamStorage::new());

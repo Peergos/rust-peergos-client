@@ -98,6 +98,102 @@ async fn usage_delete_roundtrip() {
     assert_eq!(after_delete, baseline, "delete must return usage to exactly the prior value");
 }
 
+// ---------------------------------------------------------------------------
+// Changing a folder of over 500 items, whose listing is split into chunks
+// ---------------------------------------------------------------------------
+
+/// A folder of `n` files, from `0.txt`, whose listing is cached.
+async fn listed_folder(ctx: &UserContext, n: usize) -> peergos_fs::FileWrapper {
+    use peergos_fs::{FileUpload, FolderUpload};
+    let files = (0..n).map(|i| FileUpload::from_bytes(format!("{i}.txt"), b"old".to_vec())).collect();
+    let home = ctx.get_home().await.unwrap();
+    home.upload_subtree(vec![FolderUpload { rel_path: vec!["dir".to_string()], files }]).await.unwrap();
+    let dir = ctx.get_by_path("dir").await.unwrap().unwrap();
+    assert_eq!(dir.children().await.unwrap().len(), n);
+    dir
+}
+
+/// The 501st item starts the second chunk of the listing.
+#[tokio::test]
+async fn big_folder_shows_its_501st_item() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let dir = listed_folder(&ctx, 500).await;
+
+    dir.upload("new.txt", b"new").await.unwrap();
+    assert_eq!(dir.children().await.unwrap().len(), 501);
+}
+
+#[tokio::test]
+async fn big_folder_shows_a_new_folder() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let dir = listed_folder(&ctx, 501).await;
+
+    dir.mkdir("new").await.unwrap();
+    assert_eq!(dir.children().await.unwrap().len(), 502);
+}
+
+#[tokio::test]
+async fn big_folder_shows_a_replaced_file() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let dir = listed_folder(&ctx, 501).await;
+
+    dir.upload("500.txt", b"new").await.unwrap();
+    assert_eq!(dir.child("500.txt").await.unwrap().unwrap().read().await.unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn big_folder_shows_a_renamed_file() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let dir = listed_folder(&ctx, 501).await;
+
+    dir.rename_child("500.txt", "new.txt").await.unwrap();
+    assert!(dir.child("500.txt").await.unwrap().is_none());
+    assert!(dir.child("new.txt").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn big_folder_can_be_listed_after_deleting_a_file() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let dir = listed_folder(&ctx, 501).await;
+
+    dir.remove_child("500.txt").await.unwrap();
+    assert_eq!(dir.children().await.unwrap().len(), 500);
+}
+
+#[tokio::test]
+async fn big_folder_shows_a_file_moved_into_it() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let dir = listed_folder(&ctx, 501).await;
+    let home = ctx.get_home().await.unwrap();
+    home.upload("new.txt", b"new").await.unwrap();
+
+    home.move_child("new.txt", &dir, true).await.unwrap();
+    assert!(dir.child("new.txt").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn big_folder_does_not_show_a_file_moved_out_of_it() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let dir = listed_folder(&ctx, 501).await;
+
+    dir.move_child("500.txt", &ctx.get_home().await.unwrap(), true).await.unwrap();
+    assert!(dir.child("500.txt").await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn share_read_between_users() {
     let server = MockServer::new();

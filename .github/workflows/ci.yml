@@ -30,4 +30,4 @@ jobs:
       # The end-to-end suite that drives the client against the in-process mock
       # Peergos server (signup/login/upload/share/revoke/... all hermetic).
       - name: Mock end-to-end tests
-        run: cargo test --release -p peergos-fs --test mock_e2e
+        run: cargo test --release -p peergos-fs --test mock_e2e --test cache_e2e
