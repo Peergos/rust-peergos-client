@@ -116,6 +116,11 @@ impl BufferedStorage {
         self.buffer.lock().unwrap().values().map(|b| b.data.len()).sum()
     }
 
+    fn count_and_size(&self) -> (usize, usize) {
+        let buf = self.buffer.lock().unwrap();
+        (buf.len(), buf.values().map(|b| b.data.len()).sum())
+    }
+
     pub fn clear(&self) {
         self.buffer.lock().unwrap().clear();
     }
@@ -432,13 +437,36 @@ impl BufferedPointers {
             Some(a) => a,
             None => return Ok(()),
         };
-        if !auto.safe.load(Ordering::SeqCst) || auto.blocks.total_size() < auto.buffer_size {
+        if !auto.safe.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if auto.blocks.total_size() < auto.buffer_size && !self.creates_writer_and_nears_one_call(&auto.blocks) {
             return Ok(());
         }
         if self.roots().is_empty() {
             return Ok(());
         }
         flush(&auto.blocks, self, owner).await
+    }
+
+    /// The server only takes a new writer's blocks in the call carrying the update that
+    /// owns it, so an update creating a writer flushes while that still fits in one call.
+    fn creates_writer_and_nears_one_call(&self, blocks: &BufferedStorage) -> bool {
+        let near = |count: usize, size: usize| {
+            count >= bulk::MAX_BULK_COMMIT_BLOCKS / 2 || size >= bulk::MAX_BULK_COMMIT_SIZE / 2
+        };
+        let (count, size) = blocks.count_and_size();
+        if !near(count, size) {
+            return false;
+        }
+        if !self.updates.lock().unwrap().iter().any(|w| w.update.original.is_none()) {
+            return false;
+        }
+        // most of the buffer is usually blocks later writes replaced, which a commit drops
+        let reachable = blocks.reachable(&self.roots());
+        let buf = blocks.buffer.lock().unwrap();
+        let size = reachable.iter().filter_map(|c| buf.get(c)).map(|b| b.data.len()).sum();
+        near(reachable.len(), size)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -669,6 +697,10 @@ impl Signers<'_> {
     fn next_sequence(&self, writer: &PublicKeyHash) -> Option<i64> {
         self.writes.iter().find(|w| &w.writer == writer).and_then(|w| w.update.sequence)
     }
+
+    fn is_new(&self, writer: &PublicKeyHash) -> bool {
+        self.writes.iter().find(|w| &w.writer == writer).is_some_and(|w| w.update.original.is_none())
+    }
 }
 
 /// Send `owner`'s buffered writes as one `bulk/commit` (`ServerBulkCommitter`):
@@ -828,9 +860,14 @@ fn split(
     let mut budget = MAX_BULK_INLINE;
     // the pre-written hashes ride along on the final call, and count against it too
     let mut count_budget = bulk::MAX_BULK_COMMIT_BLOCKS.saturating_sub(commit.pre_written_count());
-    let mut last_writers = Vec::new();
+    let n = commit.writers.len();
+    let mut last_writers: Vec<Option<bulk::WriterCommit>> = (0..n).map(|_| None).collect();
     let mut deferred: Vec<(PublicKeyHash, Vec<InlineBlock>)> = Vec::new();
-    for (i, w) in commit.writers.into_iter().enumerate() {
+    // a new writer's blocks are only taken in the call carrying the update that owns it,
+    // so new writers fill the final call first
+    let mut indexed: Vec<(usize, bulk::WriterCommit)> = commit.writers.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(_, w)| !signers.is_new(&w.writer));
+    for (i, w) in indexed {
         let mut inline = Vec::with_capacity(w.block_count());
         for (data, is_raw) in w.cbor_blocks.into_iter().map(|b| (b, false)).chain(w.raw_blocks.into_iter().map(|b| (b, true))) {
             inline.push(InlineBlock { cid: build_cid(peergos_crypto::hash::sha256(&data), is_raw)?, data, is_raw });
@@ -849,7 +886,7 @@ fn split(
             }
         }
         rest.extend(ordered);
-        last_writers.push(bulk::WriterCommit {
+        last_writers[i] = Some(bulk::WriterCommit {
             writer: w.writer.clone(),
             cbor_blocks: cbor,
             raw_blocks: raw,
@@ -904,7 +941,7 @@ fn split(
         .filter(|c| !c.is_empty())
         .map(|writers| bulk::BulkCommit { tid: Some(tid.clone()), writers })
         .collect();
-    Ok((blocks_only, bulk::BulkCommit { tid: commit.tid, writers: last_writers }))
+    Ok((blocks_only, bulk::BulkCommit { tid: commit.tid, writers: last_writers.into_iter().flatten().collect() }))
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 //! access is different, and still re-keys.
 
 use super::*;
+use std::collections::HashSet;
 
 /// Everything in a subtree that lives in the subtree's own writing space.
 #[derive(Default)]
@@ -584,12 +585,26 @@ pub(crate) fn find_nested_writing_spaces<'a>(
     store: &'a Arc<dyn ContentAddressedStorage>,
     mutable: &'a dyn MutablePointers,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
+    find_nested_writing_spaces_until(dir, out, &|_| false, store, mutable)
+}
+
+/// The same, stopping once those found are `enough`.
+pub(crate) fn find_nested_writing_spaces_until<'a>(
+    dir: &'a AbsoluteCapability,
+    out: &'a mut Vec<(AbsoluteCapability, AbsoluteCapability)>,
+    enough: &'a (dyn Fn(&[(AbsoluteCapability, AbsoluteCapability)]) -> bool + Sync),
+    store: &'a Arc<dyn ContentAddressedStorage>,
+    mutable: &'a dyn MutablePointers,
+) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
     Box::pin(async move {
         for child in list_directory(dir, store.clone(), mutable).await? {
+            if enough(out) {
+                return Ok(());
+            }
             if child.cap.writer != dir.writer {
                 out.push((child.cap, dir.clone()));
             } else if child.is_dir != Some(false) {
-                match find_nested_writing_spaces(&child.cap, out, store, mutable).await {
+                match find_nested_writing_spaces_until(&child.cap, out, enough, store, mutable).await {
                     Err(Error::Protocol(m)) if m.contains("points to a file") => {}
                     r => r?,
                 }
@@ -617,15 +632,28 @@ pub(crate) async fn switch_writer(
     store: Arc<dyn ContentAddressedStorage>,
     mutable: Arc<dyn MutablePointers>,
 ) -> Result<AbsoluteCapability> {
+    let owner = &space.owner;
+    // The new writer is created in a commit of its own first, once for all the attempts. A
+    // server without bulk commits takes its owner's update before the writer exists, which
+    // mustn't yet point the holder at it
+    let new_pair = SigningKeyPair::random_writer()?;
+    let tid = store.start_transaction(owner).await?;
+    let new_hash = put_signing_key(store.as_ref(), owner, parent, &new_pair.public, &tid).await?;
+    let new_signer = SigningPrivateKeyAndPublicHash::new(new_hash, new_pair.secret);
+    init_writer(owner, parent, &new_signer, &store, mutable.as_ref(), &tid).await?;
+    store.close_transaction(owner, &tid).await?;
+    let empty = mutable.get_pointer_target(owner, &new_signer.public_key_hash, store.as_ref()).await?;
+
     let mut attempts = 5;
-    loop {
+    let res = loop {
         let net = BufferedNetwork::with_defaults(store.clone(), mutable.clone());
         net.disable_commits();
         let bstore: Arc<dyn ContentAddressedStorage> = net.storage();
         let bmut = net.pointers();
         let res = async {
-            let new_cap = switch_writer_once(space, parent, from, also_linked, mirror_bat, &bstore, bmut.as_ref()).await?;
-            net.commit(&space.owner).await?;
+            let new_cap =
+                switch_writer_once(space, parent, &new_signer, &empty, from, also_linked, mirror_bat, &bstore, bmut.as_ref()).await?;
+            net.commit(owner).await?;
             Ok(new_cap)
         }
         .await;
@@ -634,14 +662,136 @@ pub(crate) async fn switch_writer(
                 attempts -= 1;
                 log::info!("Retrying the move of {} to a new writer: {e}", space.writer);
             }
-            r => return r,
+            r => break r,
+        }
+    };
+    match res {
+        Ok(new_cap) if new_cap.writer == new_signer.public_key_hash => Ok(new_cap),
+        // moved already, by an earlier attempt
+        Ok(new_cap) => {
+            remove_unused_writer(owner, parent, &new_signer, &empty, &store, mutable.as_ref()).await;
+            Ok(new_cap)
+        }
+        Err(e) => {
+            remove_unused_writer(owner, parent, &new_signer, &empty, &store, mutable.as_ref()).await;
+            Err(e)
         }
     }
 }
 
+/// Take back a new writer that no move used, so moves that fail don't each leave one
+/// behind. Its pointer is deleted from the empty version it was created at, so a writer
+/// whose move did land, unknown to us, is left as it is.
+async fn remove_unused_writer(
+    owner: &PublicKeyHash,
+    parent: &SigningPrivateKeyAndPublicHash,
+    unused: &SigningPrivateKeyAndPublicHash,
+    empty: &PointerUpdate,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) {
+    for _ in 0..3 {
+        let res: Result<()> = async {
+            let tid = store.start_transaction(owner).await?;
+            let deletion = PointerUpdate::new(empty.updated.clone(), None, PointerUpdate::increment(empty.sequence));
+            if !mutable.set_pointer_update(owner, unused, &deletion).await? {
+                return Err(Error::Protocol("removing an unused writer's pointer was rejected".into()));
+            }
+            remove_owned_writer(owner, parent, &unused.public_key_hash, store, mutable, &tid).await?;
+            store.close_transaction(owner, &tid).await?;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => return,
+            Err(e) => log::info!("Couldn't remove the unused new writer {}: {e}", unused.public_key_hash),
+        }
+    }
+}
+
+/// The writers `writer` owns directly.
+pub(crate) async fn owned_writers(
+    owner: &PublicKeyHash,
+    writer: &PublicKeyHash,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Vec<PublicKeyHash>> {
+    let (_, wd, owned) = match open_champ(owner, writer, "owned", store, mutable).await {
+        Ok(x) => x,
+        Err(_) => return Ok(Vec::new()),
+    };
+    if wd.get("owned").is_none() {
+        return Ok(Vec::new());
+    }
+    let root = store
+        .get(owner, owned.root_hash(), None)
+        .await?
+        .ok_or_else(|| Error::Protocol("owned champ root missing".into()))?;
+    let mut res = Vec::new();
+    for mapping in Champ::from_cbor(&root)?.collect_mappings(owner, store.as_ref()).await? {
+        let mut key = mapping.key.clone();
+        key.reverse();
+        res.push(PublicKeyHash::from_cbor(&CborObject::from_bytes(&key)?)?);
+    }
+    Ok(res)
+}
+
+/// The writing spaces in `space` whose writer its writer owns directly. They go with the
+/// space to its new writer: a revoke takes a key away from the writer its holder is under,
+/// and would leave it owned, and so able to write, under the old one, which nothing holds
+/// once it is retired.
+async fn owned_spaces(
+    space: &AbsoluteCapability,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Vec<AbsoluteCapability>> {
+    let owned: HashSet<PublicKeyHash> = owned_writers(&space.owner, &space.writer, store, mutable).await?.into_iter().collect();
+    if owned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::new();
+    find_nested_writing_spaces_until(space, &mut found, &|f: &[(AbsoluteCapability, AbsoluteCapability)]| {
+        let have: HashSet<&PublicKeyHash> = f.iter().filter(|(c, _)| c.is_writable()).map(|(c, _)| &c.writer).collect();
+        owned.iter().all(|w| have.contains(w))
+    }, store, mutable)
+    .await?;
+    let mut res: Vec<AbsoluteCapability> = Vec::new();
+    for (cap, _) in found {
+        if !owned.contains(&cap.writer) || !cap.is_writable() || res.iter().any(|c| c.writer == cap.writer) {
+            continue;
+        }
+        if moves_with_its_holder(&cap, store, mutable).await? {
+            res.push(cap);
+        } else {
+            log::warn!("Leaving the writing space of {} under the old writer of the one it is in", cap.writer);
+        }
+    }
+    Ok(res)
+}
+
+/// Whether a nested space's root has what re-owning it needs: a link to its parent, and
+/// its own signer. Without these it is left where it is rather than stopping the space
+/// around it moving.
+async fn moves_with_its_holder(
+    cap: &AbsoluteCapability,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<bool> {
+    let champ = open_writer_champ(cap, store.clone(), mutable).await?;
+    let Some(root) = fetch_chunk_node(&champ, cap, &cap.map_key, &cap.bat, store.as_ref()).await? else {
+        return Ok(false);
+    };
+    let Some(w) = cap.w_base_key.as_ref() else { return Ok(false) };
+    Ok(matches!(root.parent_link(&cap.r_base_key), Ok(Some(_)))
+        && root.get_signer(&cap.r_base_key, w).is_ok_and(|s| s.public_key_hash == cap.writer))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn switch_writer_once(
     space: &AbsoluteCapability,
     parent: &SigningPrivateKeyAndPublicHash,
+    new_signer: &SigningPrivateKeyAndPublicHash,
+    empty: &PointerUpdate,
     from: Option<&NestedSpace>,
     also_linked: &[AbsoluteCapability],
     mirror_bat: Option<&BatId>,
@@ -650,7 +800,7 @@ async fn switch_writer_once(
 ) -> Result<AbsoluteCapability> {
     let owner = &space.owner;
     let w_base_key = space.w_base_key.clone().ok_or_else(|| Error::Protocol("writing space is not writable".into()))?;
-    let (old_pointer, old_wd, old_tree) = open_champ(owner, &space.writer, "tree", store, mutable).await?;
+    let (_, _, old_tree) = open_champ(owner, &space.writer, "tree", store, mutable).await?;
     let root = fetch_chunk_node(&old_tree, space, &space.map_key, &space.bat, store.as_ref())
         .await?
         .ok_or_else(|| Error::Protocol("Writing space root is missing".into()))?;
@@ -663,14 +813,11 @@ async fn switch_writer_once(
             .ok_or_else(|| Error::Protocol("link node has no target".into()));
     }
     let old_signer = root.get_signer(&space.r_base_key, &w_base_key)?;
+    let nested = owned_spaces(space, store, mutable).await?;
+    let new_hash = new_signer.public_key_hash.clone();
 
-    let new_pair = SigningKeyPair::random_writer()?;
     let tid = store.start_transaction(owner).await?;
-    let new_hash = put_signing_key(store.as_ref(), owner, parent, &new_pair.public, &tid).await?;
-    let new_signer = SigningPrivateKeyAndPublicHash::new(new_hash.clone(), new_pair.secret);
-    add_owned_writer(owner, parent, &new_signer, store, mutable, &tid).await?;
-
-    let mut new_root = with_writer_link(&root, &space.r_base_key, &w_base_key, &new_signer)?;
+    let mut new_root = with_writer_link(&root, &space.r_base_key, &w_base_key, new_signer)?;
     if let Some(n) = from {
         let link = root
             .parent_link(&space.r_base_key)?
@@ -678,19 +825,18 @@ async fn switch_writer_once(
         let link = RelCap { writer: Some(n.holder_signer.public_key_hash.clone()), ..link };
         new_root = with_parent_link(&new_root, &space.r_base_key, &link)?;
     }
-    let root_cid = put_block_signed(store.as_ref(), owner, &new_signer, new_root.to_cbor().to_bytes(), &tid).await?;
+    // the cryptree is a content addressed champ, and nodes in one writing space name their
+    // children without a writer, so the new writer takes the old one's as it is
+    let root_cid = put_block_signed(store.as_ref(), owner, new_signer, new_root.to_cbor().to_bytes(), &tid).await?;
     let mut tree = ChampWrapper::create(owner.clone(), old_tree.root_hash().clone(), None, store.clone(), identity_key_hasher()).await?;
     let current = tree.get(&space.map_key).await?;
-    tree.put(&new_signer, &space.map_key, &current, Some(CborObject::MerkleLink(root_cid.to_bytes())), &tid).await?;
-    let owned_root = put_block_signed(store.as_ref(), owner, &new_signer, Champ::empty().serialize(), &tid).await?;
-    let wd = CborObject::map()
-        .put("controller", new_hash.to_cbor())
-        .put("owned", CborObject::MerkleLink(owned_root.to_bytes()))
-        .put("tree", CborObject::MerkleLink(tree.root_hash().to_bytes()))
-        .build();
-    let wd_cid = put_block_signed(store.as_ref(), owner, &new_signer, wd.to_bytes(), &tid).await?;
+    tree.put(new_signer, &space.map_key, &current, Some(CborObject::MerkleLink(root_cid.to_bytes())), &tid).await?;
+    let wd_cid = empty.updated.clone().ok_or_else(|| Error::Protocol("new writer has no data".into()))?;
+    let wd = store.get(owner, &wd_cid, None).await?.ok_or_else(|| Error::Protocol("new writer's data is missing".into()))?;
+    let wd = set_field(&wd, "tree", CborObject::MerkleLink(tree.root_hash().to_bytes()))?;
+    let new_wd_cid = put_block_signed(store.as_ref(), owner, new_signer, wd.to_bytes(), &tid).await?;
     if !mutable
-        .set_pointer_update(owner, &new_signer, &PointerUpdate::new(None, Some(wd_cid), PointerUpdate::increment(None)))
+        .set_pointer_update(owner, new_signer, &PointerUpdate::new(Some(wd_cid), Some(new_wd_cid), PointerUpdate::increment(empty.sequence)))
         .await?
     {
         return Err(Error::Protocol("new writer's pointer rejected".into()));
@@ -700,10 +846,35 @@ async fn switch_writer_once(
     if let Some(n) = from {
         point_holder_at(n, &new_cap, mirror_bat, store, mutable).await?;
     }
+    // the retired writer goes wherever its successor is moved, and is taken away with it, as
+    // by a revoke of write access: those the space was shared with hold its key
+    add_owned_writer(owner, new_signer, &old_signer, store, mutable, &tid).await?;
+    remove_owned_writer(owner, parent, &old_signer.public_key_hash, store, mutable, &tid).await?;
+    // while we hold the old signer, which is what can disown them
+    for n in &nested {
+        let (old_writer, new_writer) = (old_signer.public_key_hash.clone(), new_hash.clone());
+        reparent_writing_space(
+            n,
+            |link| {
+                let writer = match link.writer {
+                    Some(w) if w == old_writer => Some(new_writer),
+                    other => other,
+                };
+                RelCap { writer, ..link }
+            },
+            &old_signer,
+            new_signer,
+            store,
+            mutable,
+            &tid,
+        )
+        .await?;
+    }
 
     // the old writer last, from the version the new one took
-    let empty = put_block_signed(store.as_ref(), owner, &old_signer, Champ::empty().serialize(), &tid).await?;
-    let mut links = ChampWrapper::create(owner.clone(), empty, None, store.clone(), identity_key_hasher()).await?;
+    let (old_pointer, old_wd, _) = open_champ(owner, &space.writer, "tree", store, mutable).await?;
+    let empty_champ = put_block_signed(store.as_ref(), owner, &old_signer, Champ::empty().serialize(), &tid).await?;
+    let mut links = ChampWrapper::create(owner.clone(), empty_champ, None, store.clone(), identity_key_hasher()).await?;
     let root_parent_writer = from.map(|n| n.holder_signer.public_key_hash.clone());
     let in_place = also_linked
         .iter()
@@ -718,6 +889,8 @@ async fn switch_writer_once(
         let cid = put_block_signed(store.as_ref(), owner, &old_signer, link.to_cbor().to_bytes(), &tid).await?;
         links.put(&old_signer, &old.map_key, &None, Some(CborObject::MerkleLink(cid.to_bytes())), &tid).await?;
     }
+    // caps to anything else in the space miss here, and are looked for under the successor
+    let old_wd = set_field(&old_wd, "next", new_hash.to_cbor())?;
     commit_champ(owner, &old_signer, "tree", &old_pointer, &old_wd, &links, store, mutable, &tid).await?;
     store.close_transaction(owner, &tid).await?;
     Ok(new_cap)

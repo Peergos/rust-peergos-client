@@ -326,9 +326,11 @@ pub async fn sync_dir(
         }
         log(&format!("Remote: bulk uploading {} small files", batch.len()));
         let mut folders: HashMap<String, UploadFolder> = HashMap::new();
+        let mut written = Vec::with_capacity(batch.len());
         for rel_path in batch {
             let local_fs = local_state.by_path(rel_path).unwrap();
             let data = local.read(&std::path::PathBuf::from(rel_path)).await?;
+            written.push(as_read(local_fs.clone(), &data));
             let (dir, fname) = split_path(rel_path);
             let folder = folders.entry(dir.clone()).or_insert_with(|| {
                 let path_comps = if dir.is_empty() {
@@ -340,15 +342,15 @@ pub async fn sync_dir(
             });
             folder.files.push(UploadFile {
                 name: fname,
-                size: local_fs.size,
+                size: data.len() as u64,
                 modified_time: local_fs.modification_time,
                 data,
             });
         }
         let folder_list: Vec<UploadFolder> = folders.into_values().collect();
         remote.upload_subtree(folder_list).await?;
-        for rel_path in batch {
-            synced.add(local_state.by_path(rel_path).cloned().unwrap());
+        for state in written {
+            synced.add(state);
         }
     }
 
@@ -562,7 +564,7 @@ async fn handle_remote_addition(
         let data = remote_fs.read(&p).await?;
         local_fs.write(&p, &data, 0).await?;
         local_fs.set_modification_time(&p, remote.modification_time).await?;
-        synced_state.add(remote.clone());
+        synced_state.add(as_read(remote.clone(), &data));
     }
     Ok(())
 }
@@ -633,7 +635,7 @@ async fn handle_local_addition(
         let data = local_fs.read(&p).await?;
         remote_fs.write(&p, &data, 0).await?;
         remote_fs.set_modification_time(&p, local.modification_time).await?;
-        synced_state.add(local.clone());
+        synced_state.add(as_read(local.clone(), &data));
     }
     Ok(())
 }
@@ -672,7 +674,7 @@ async fn handle_concurrent_addition(
         let data = remote_fs.read(&p).await?;
         local_fs.write(&p, &data, 0).await?;
         local_fs.set_modification_time(&p, remote.modification_time).await?;
-        synced_state.add(remote.clone());
+        synced_state.add(as_read(remote.clone(), &data));
 
         let rp = std::path::PathBuf::from(&renamed.rel_path);
         if let Some(parent) = rp.parent() {
@@ -684,7 +686,7 @@ async fn handle_concurrent_addition(
         let data = local_fs.read(&rp).await?;
         remote_fs.write(&rp, &data, 0).await?;
         remote_fs.set_modification_time(&rp, renamed.modification_time).await?;
-        synced_state.add(renamed);
+        synced_state.add(as_read(renamed, &data));
     }
     Ok(())
 }
@@ -758,7 +760,7 @@ async fn handle_local_delete(
         let data = remote_fs.read(&p).await?;
         local_fs.write(&p, &data, 0).await?;
         local_fs.set_modification_time(&p, remote.modification_time).await?;
-        synced_state.add(remote.clone());
+        synced_state.add(as_read(remote.clone(), &data));
         if !sync_local_deletes && synced_state.has_local_delete(&remote.rel_path) {
             synced_state.remove_local_delete(&remote.rel_path);
         }
@@ -837,7 +839,7 @@ async fn handle_remote_delete(
         let data = local_fs.read(&p).await?;
         remote_fs.write(&p, &data, 0).await?;
         remote_fs.set_modification_time(&p, local.modification_time).await?;
-        synced_state.add(local.clone());
+        synced_state.add(as_read(local.clone(), &data));
         if !sync_remote_deletes && synced_state.has_remote_delete(&local.rel_path) {
             synced_state.remove_remote_delete(&local.rel_path);
         }
@@ -880,7 +882,7 @@ async fn handle_both_exist(
             let data = remote_fs.read(&p).await?;
             local_fs.write(&p, &data, 0).await?;
             local_fs.set_modification_time(&p, remote.modification_time).await?;
-            synced_state.add(remote.clone());
+            synced_state.add(as_read(remote.clone(), &data));
 
             let rp = std::path::PathBuf::from(&renamed.rel_path);
             if let Some(parent) = rp.parent() {
@@ -892,7 +894,7 @@ async fn handle_both_exist(
             let data = local_fs.read(&rp).await?;
             remote_fs.write(&rp, &data, 0).await?;
             remote_fs.set_modification_time(&rp, renamed.modification_time).await?;
-            synced_state.add(renamed);
+            synced_state.add(as_read(renamed, &data));
             synced_state.remove_remote_delete(&remote.rel_path);
         } else {
             log(&format!("Sync Local: Copying changes to {}", remote.rel_path));
@@ -905,7 +907,7 @@ async fn handle_both_exist(
             let data = remote_fs.read(&p).await?;
             local_fs.write(&p, &data, 0).await?;
             local_fs.set_modification_time(&p, remote.modification_time).await?;
-            synced_state.add(remote.clone());
+            synced_state.add(as_read(remote.clone(), &data));
         }
     } else if synced.equals_ignore_modtime(remote) {
         // local-only change (synced matches remote, local differs)
@@ -929,7 +931,7 @@ async fn handle_both_exist(
             let data = remote_fs.read(&p).await?;
             local_fs.write(&p, &data, 0).await?;
             local_fs.set_modification_time(&p, remote.modification_time).await?;
-            synced_state.add(remote.clone());
+            synced_state.add(as_read(remote.clone(), &data));
 
             let rp = std::path::PathBuf::from(&renamed.rel_path);
             if let Some(parent) = rp.parent() {
@@ -941,7 +943,7 @@ async fn handle_both_exist(
             let data = local_fs.read(&rp).await?;
             remote_fs.write(&rp, &data, 0).await?;
             remote_fs.set_modification_time(&rp, renamed.modification_time).await?;
-            synced_state.add(renamed);
+            synced_state.add(as_read(renamed, &data));
             synced_state.remove_local_delete(&local.rel_path);
         } else {
             log(&format!("Sync Remote: Copying changes to {}", local.rel_path));
@@ -954,7 +956,7 @@ async fn handle_both_exist(
             let data = local_fs.read(&p).await?;
             remote_fs.write(&p, &data, 0).await?;
             remote_fs.set_modification_time(&p, local.modification_time).await?;
-            synced_state.add(local.clone());
+            synced_state.add(as_read(local.clone(), &data));
         }
     } else {
         handle_concurrent_change(synced, local, remote, local_fs, remote_fs, synced_state, log).await?;
@@ -984,7 +986,7 @@ async fn handle_concurrent_change(
         let data = local_fs.read(&p).await?;
         remote_fs.write(&p, &data, 0).await?;
         remote_fs.set_modification_time(&p, local.modification_time).await?;
-        synced_state.add(local.clone());
+        synced_state.add(as_read(local.clone(), &data));
     } else {
         log(&format!("Sync Remote: Concurrent change: {} renaming local version", local.rel_path));
         let renamed = rename_on_conflict(local_fs, Some(remote_fs), std::path::Path::new(&local.rel_path), local).await?;
@@ -997,7 +999,7 @@ async fn handle_concurrent_change(
         let data = remote_fs.read(&p).await?;
         local_fs.write(&p, &data, 0).await?;
         local_fs.set_modification_time(&p, remote.modification_time).await?;
-        synced_state.add(remote.clone());
+        synced_state.add(as_read(remote.clone(), &data));
 
         let rp = std::path::PathBuf::from(&renamed.rel_path);
         if let Some(parent) = rp.parent() {
@@ -1009,7 +1011,7 @@ async fn handle_concurrent_change(
         let data = local_fs.read(&rp).await?;
         remote_fs.write(&rp, &data, 0).await?;
         remote_fs.set_modification_time(&rp, renamed.modification_time).await?;
-        synced_state.add(renamed);
+        synced_state.add(as_read(renamed, &data));
     }
     Ok(())
 }
@@ -1070,6 +1072,25 @@ async fn rename_on_conflict(
 }
 
 /// A file moved into a folder that took its name has to make way for the folder first
+/// The state a copy put at its target: the bytes it read, which may have changed since the scan
+fn as_read(scanned: FileState, data: &[u8]) -> FileState {
+    if data.len() as u64 == scanned.size {
+        if let Ok(root) = peergos_fs::content_root_hash(data, scanned.chunk_size) {
+            if root.hash.as_slice() == scanned.hash {
+                return scanned;
+            }
+        }
+    }
+    let mut res = scanned;
+    res.size = data.len() as u64;
+    if let Ok(root) = peergos_fs::content_root_hash(data, res.chunk_size) {
+        if let Ok(h) = root.hash.as_slice().try_into() {
+            res.hash = h;
+        }
+    }
+    res
+}
+
 async fn move_file(fs: &dyn SyncFilesystem, from: &Path, to: &Path) -> Result<()> {
     if !to.starts_with(from) {
         return fs.move_to(from, to).await;

@@ -310,12 +310,8 @@ async fn fetch_follow_requests(
 
     // Authenticate with a signed timestamp.
     let signed_time = user.signer.secret.sign_message(&CborObject::Long(now_millis()).to_bytes(), peergos_core::SigningDomain::TimeLimited)?;
-    let url = format!(
-        "{SOCIAL_URL}getFollowRequests?owner={}&auth={}",
-        url_encode(&user.identity.to_string()),
-        to_hex(&signed_time)
-    );
-    let res = poster.get(&url).await?;
+    let url = format!("{SOCIAL_URL}getFollowRequests?owner={}", url_encode(&user.identity.to_string()));
+    let res = crate::signed_request::send(poster, &url, "auth", &signed_time).await?;
     // Response is a length-prefixed byte array wrapping a cbor list.
     if res.len() < 4 {
         return Ok((Vec::new(), Vec::new()));
@@ -1245,6 +1241,10 @@ async fn append_cap_to_friend(
         Some(e) => crate::read_file(&e.cap, store.clone(), mutable).await?.1,
         None => Vec::new(),
     };
+    // a share sent again, e.g. by a move to hybrid writers that stopped part way, isn't added twice
+    if parse_caps(&contents).is_ok_and(|caps| caps.contains(cap)) {
+        return Ok(());
+    }
     contents.extend_from_slice(&cap.to_cbor().to_bytes());
     crate::upload_file(&friend_dir, store_filename, &contents, None, Some(signer), user.mirror_bat_id().as_ref(), store, mutable).await?;
     Ok(())
@@ -1341,6 +1341,11 @@ async fn read_cap_store(
         Some(e) => crate::read_file(&e.cap, store, mutable).await?.1,
         None => return Ok(Vec::new()),
     };
+    parse_caps(&bytes)
+}
+
+/// The caps in a concatenated capability store.
+fn parse_caps(bytes: &[u8]) -> Result<Vec<AbsoluteCapability>> {
     let mut caps = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {

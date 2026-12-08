@@ -57,6 +57,11 @@ async fn ed25519_account_moves_to_hybrid_writers_on_login() {
     assert!(old_home.writer.is_identity());
 
     set_hybrid_writers(true);
+    server.set_auth_keys(false);
+    UserContext::sign_in("alice", "apw", None, poster.clone(), store.clone(), mutable.clone()).await.unwrap();
+    let alice = peergos_fs::login("alice", "apw", poster.as_ref(), store.clone(), mutable.as_ref(), None).await.unwrap();
+    assert_eq!(alice.home(), Some(&old_home), "no move until the home server can take an SLH-DSA identity");
+    server.set_auth_keys(true);
     let ctx = UserContext::sign_in("alice", "apw", None, poster.clone(), store.clone(), mutable.clone()).await.unwrap();
     let alice = peergos_fs::login("alice", "apw", poster.as_ref(), store.clone(), mutable.as_ref(), None).await.unwrap();
     let home = alice.home().unwrap().clone();
@@ -80,6 +85,11 @@ async fn ed25519_account_moves_to_hybrid_writers_on_login() {
     let names: Vec<String> = peergos_fs::list_directory(&old_home, store.clone(), mutable.as_ref()).await.unwrap()
         .into_iter().map(|e| e.name).collect();
     assert_eq!(names, vec!["alice".to_string()]);
+
+    // a cap to anything else in the old space is looked for under the writer it moved to
+    assert!(note.writer.is_identity());
+    let (_, props) = peergos_fs::retrieve_file_metadata(&note, store.clone(), mutable.as_ref()).await.unwrap();
+    assert_eq!(props.name, "note.txt");
 
     let pub_cap = ctx.get_public_capability("/alice/pub.txt").await.unwrap();
     assert!(!pub_cap.writer.is_identity());

@@ -78,15 +78,12 @@ impl SecretLinkSummary {
     }
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 /// `TimeLimitedClient.signNow`: sign `CborLong(now_millis)` with the identity key —
 /// the auth token the space-usage endpoints expect.
-fn signed_now(secret: &SecretSigningKey) -> Result<String> {
+fn signed_now(secret: &SecretSigningKey) -> Result<Vec<u8>> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-    Ok(to_hex(&secret.sign_message(&CborObject::Long(now).to_bytes(), peergos_core::SigningDomain::TimeLimited)?))
+    secret.sign_message(&CborObject::Long(now).to_bytes(), peergos_core::SigningDomain::TimeLimited)
 }
 
 fn parse_cbor_long(res: &[u8]) -> Result<i64> {
@@ -230,7 +227,12 @@ impl UserContext {
             let username = u.username.clone();
             async move { login(&username, password, poster.as_ref(), store.clone(), mutable.as_ref(), mfa).await }
         };
-        if user.home().is_some_and(|h| h.writer.is_identity()) {
+        // only once our home server can take an SLH-DSA identity's signatures, so a
+        // rotation to one comes first and our new writers name it. A started move is
+        // finished regardless.
+        if user.home().is_some_and(|h| h.writer.is_ed25519())
+            && crate::auth_key::home_accepts_auth_keys(&user, poster.as_ref()).await
+        {
             log::info!("{UPGRADING_MESSAGE}");
             let ctx = Self::for_user(user.clone(), poster, store, mutable);
             match ctx.switch_home_to_hybrid_writer().await {
@@ -241,8 +243,8 @@ impl UserContext {
                 }
             }
         }
-        let moving = user.stored_home.as_ref().is_some_and(|h| h.writer.is_identity())
-            && user.home().is_some_and(|h| !h.writer.is_identity());
+        let moving = user.stored_home.as_ref().is_some_and(|h| h.writer.is_ed25519())
+            && user.home().is_some_and(|h| !h.writer.is_ed25519());
         if moving {
             log::info!("{UPGRADING_MESSAGE}");
             let ctx = Self::for_user(user.clone(), poster, store, mutable);
@@ -325,8 +327,10 @@ impl UserContext {
             .collect();
         let home_signer = crate::recover_signer(&home, self.store.clone(), self.mutable.as_ref()).await?;
         self.switch_nested_spaces(&home, &home_signer, &quotas).await?;
-        self.reshare_after_move().await?;
+        let resent = self.reshare_after_move().await;
         self.update_published_caps("").await?;
+        // the entry point is what ends the move, so with anything unsent it stays for the next login to retry
+        resent?;
         crate::login::replace_home_entry_point(
             &user.username,
             password,
@@ -360,7 +364,7 @@ impl UserContext {
                 let Ok((_, props)) = crate::retrieve_file_metadata(&cap, self.store.clone(), self.mutable.as_ref()).await else {
                     continue;
                 };
-                let moved = if cap.writer.is_identity() {
+                let moved = if cap.writer.is_ed25519() {
                     let n = crate::writing_space::NestedSpace { cap: cap.clone(), holder, holder_signer: space_signer.clone() };
                     let mirror = user.mirror_bat_id();
                     let new_cap = crate::writing_space::switch_writer(
@@ -391,25 +395,119 @@ impl UserContext {
     }
 
     /// Send every share and link again with the caps they have after moving to
-    /// hybrid writers. One that can't be sent, e.g. to a former friend or of a file
-    /// that is gone, mustn't stop the others.
+    /// hybrid writers. One that fails is noted and doesn't stop the others, and with any
+    /// noted the move isn't finished, for the next login to retry. Those that can never
+    /// be sent again are passed over: shares and links of files that are gone, shares
+    /// with those whose sharing folder is gone, write shares and writable links of files
+    /// that are no longer a writing space of their own, and links to files not ours.
     async fn reshare_after_move(&self) -> Result<()> {
         let user = self.require_user()?;
-        let mut targets: Vec<String> = Vec::new();
+        let mut unsent: Vec<String> = Vec::new();
+        let mut links: std::collections::BTreeMap<i64, (String, crate::LinkProperties)> = Default::default();
         for (dir, state) in crate::get_all_shares(user, self.store.clone(), self.mutable.as_ref()).await? {
-            for name in state.read_shares().keys().chain(state.write_shares().keys()).chain(state.links().keys()) {
-                let full = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
-                if !targets.contains(&full) {
-                    targets.push(full);
+            let full = |name: &str| if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+            for (writable, shares) in [(false, state.read_shares()), (true, state.write_shares())] {
+                for (name, with) in shares {
+                    let path = full(name);
+                    if let Err(e) = self.share_again(&path, with, writable).await {
+                        let what = format!("{} share of {path}", if writable { "write" } else { "read" });
+                        log::warn!("Couldn't send the {what} again after moving to hybrid writers: {e}");
+                        unsent.push(what);
+                    }
+                }
+            }
+            for (name, props) in state.links() {
+                for lp in props {
+                    links.entry(lp.label).or_insert_with(|| (full(name), lp.clone()));
                 }
             }
         }
-        let mut sent = std::collections::HashSet::new();
-        for t in targets {
-            if let Err(e) = self.reshare_with(&t, &mut sent).await {
-                log::warn!("Couldn't send the shares of {t} again after moving to hybrid writers: {e}");
+        for (path, lp) in links.into_values() {
+            if let Err(e) = self.link_again(&path, lp).await {
+                let what = format!("secret link to {path}");
+                log::warn!("Couldn't send the {what} again after moving to hybrid writers: {e}");
+                unsent.push(what);
             }
         }
+        if !unsent.is_empty() {
+            return Err(Error::Protocol(format!("Couldn't send again the {}", unsent.join(", the "))));
+        }
+        Ok(())
+    }
+
+    /// By home-relative path, read a second time if the first finds nothing: a read can
+    /// come back empty, rather than failing, when a block it wanted isn't there.
+    async fn get_after_retry(&self, path: &str) -> Result<Option<crate::FileWrapper>> {
+        match self.get_by_path(path).await? {
+            Some(f) => Ok(Some(f)),
+            None => self.get_by_path(path).await,
+        }
+    }
+
+    /// A file whose share or link can be sent again, or None if it never can: it is
+    /// gone, or it was shared for writing and is no longer a writing space of its own.
+    async fn can_send_again(&self, path: &str, writable: bool) -> Result<Option<crate::FileWrapper>> {
+        let Some(file) = self.get_after_retry(path).await? else { return Ok(None) };
+        if !writable {
+            return Ok(Some(file));
+        }
+        let cap = file.capability();
+        let (node, _) = crate::retrieve_file_metadata(cap, self.store.clone(), self.mutable.as_ref()).await?;
+        let own_space = node.parent_link(&cap.r_base_key)?.and_then(|p| p.writer).is_some_and(|w| w != cap.writer);
+        Ok(own_space.then_some(file))
+    }
+
+    async fn share_again(&self, path: &str, with: &std::collections::BTreeSet<String>, writable: bool) -> Result<()> {
+        let user = self.require_user()?;
+        let Some(file) = self.can_send_again(path, writable).await? else {
+            log::debug!("Not sharing {path} again after moving to hybrid writers");
+            return Ok(());
+        };
+        let home = self.get_home().await?;
+        let trimmed = path.trim_matches('/');
+        let (parent_path, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+        for u in with {
+            // a former friend, whose sharing folder is gone
+            if home.get_by_path(&format!("shared/{u}")).await?.is_none() {
+                continue;
+            }
+            if writable {
+                let parent = self
+                    .get_by_path(parent_path)
+                    .await?
+                    .ok_or_else(|| Error::Protocol(format!("no parent for {path}")))?;
+                crate::share_write_access(user, parent_path, parent.capability(), name, u, self.store.clone(), self.mutable.as_ref())
+                    .await?;
+            } else {
+                crate::share_read_access(user, path, file.capability(), u, self.store.clone(), self.mutable.as_ref()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Point a link at the new caps of its files.
+    async fn link_again(&self, path: &str, lp: crate::LinkProperties) -> Result<()> {
+        let user = self.require_user()?;
+        let mirror = self.get_mirror_bat().await?;
+        // deleted, with a stale record still naming its label
+        if !crate::secret_link_exists(&user.identity, lp.label, mirror.as_ref(), &self.store, self.mutable.as_ref()).await? {
+            return Ok(());
+        }
+        let files: Vec<(String, bool)> = if lp.members.is_empty() {
+            vec![(path.trim_matches('/').to_string(), lp.writable)]
+        } else {
+            lp.members.iter().map(|m| self.home_relative(&m.path).map(|p| (p, m.writable))).collect::<Result<_>>()?
+        };
+        for (f, writable) in &files {
+            let ok = self.can_send_again(f, *writable).await?.is_some_and(|file| file.capability().owner == user.identity);
+            if !ok {
+                log::debug!("Not sending the secret link to {path} again after moving to hybrid writers");
+                return Ok(());
+            }
+        }
+        let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+        let writable = files.iter().filter(|(_, w)| *w).map(|(p, _)| p.clone()).collect();
+        self.mint_link(&paths, &writable, lp).await?;
         Ok(())
     }
 
@@ -1704,11 +1802,8 @@ impl UserContext {
     pub async fn get_quota(&self) -> Result<i64> {
         let user = self.require_user()?;
         let auth = signed_now(&user.signer.secret)?;
-        let url = format!(
-            "{SPACE_USAGE_URL}quota?owner={}&auth={auth}",
-            url_encode(&user.identity.to_string()),
-        );
-        parse_cbor_long(&self.poster.get(&url).await?)
+        let url = format!("{SPACE_USAGE_URL}quota?owner={}", url_encode(&user.identity.to_string()));
+        parse_cbor_long(&crate::signed_request::send(self.poster.as_ref(), &url, "auth", &auth).await?)
     }
 
     /// The hostname serving this user's secret/public links (`getLinkHost`), for
@@ -1734,11 +1829,8 @@ impl UserContext {
     async fn usage(&self, local: bool) -> Result<i64> {
         let user = self.require_user()?;
         let auth = signed_now(&user.signer.secret)?;
-        let url = format!(
-            "{SPACE_USAGE_URL}usage?owner={}&local={local}&auth={auth}",
-            url_encode(&user.identity.to_string()),
-        );
-        parse_cbor_long(&self.poster.get(&url).await?)
+        let url = format!("{SPACE_USAGE_URL}usage?owner={}&local={local}", url_encode(&user.identity.to_string()));
+        parse_cbor_long(&crate::signed_request::send(self.poster.as_ref(), &url, "auth", &auth).await?)
     }
 
     /// Request additional storage quota (`requestSpace`). The server may grant it
@@ -1755,12 +1847,8 @@ impl UserContext {
             payment_proof: None,
         };
         let signed = user.signer.secret.sign_message(&req.serialize(), peergos_core::SigningDomain::SpaceRequest)?;
-        let auth = to_hex(&signed);
-        let url = format!(
-            "{SPACE_USAGE_URL}request?owner={}&req={auth}",
-            url_encode(&user.identity.to_string()),
-        );
-        let res = self.poster.get(&url).await?;
+        let url = format!("{SPACE_USAGE_URL}request?owner={}", url_encode(&user.identity.to_string()));
+        let res = crate::signed_request::send(self.poster.as_ref(), &url, "req", &signed).await?;
         PaymentProperties::from_cbor(&CborObject::from_bytes(&res)?)
     }
 
@@ -1772,10 +1860,10 @@ impl UserContext {
         let user = self.require_user()?;
         let auth = signed_now(&user.signer.secret)?;
         let url = format!(
-            "{SPACE_USAGE_URL}payment-properties?owner={}&new-client-secret={new_client_secret}&auth={auth}",
+            "{SPACE_USAGE_URL}payment-properties?owner={}&new-client-secret={new_client_secret}",
             url_encode(&user.identity.to_string()),
         );
-        let res = self.poster.get(&url).await?;
+        let res = crate::signed_request::send(self.poster.as_ref(), &url, "auth", &auth).await?;
         PaymentProperties::from_cbor(&CborObject::from_bytes(&res)?)
     }
 

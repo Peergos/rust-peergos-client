@@ -228,3 +228,33 @@ fn mldsa44_matches_the_jdk() {
     assert_eq!(ours.len(), mldsa::SIGNATURE_BYTES);
     assert!(mldsa::verify(&ours, b"peergos", &jdk_public));
 }
+
+#[test]
+fn slhdsa_keygen_matches_fips205_vector() {
+    let hex = |s: &str| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
+    // ACVP SLH-DSA keyGen, SLH-DSA-SHA2-128f, tcId 21
+    let mut seed = hex("E5A7E79DC46B94BDE6CBFFC93ECAD53C");
+    seed.extend(hex("2598A43798E5E2B37CE6554EE2E0B94A"));
+    seed.extend(hex("0FE9F62E3BFE273BA8E205BF8B4D8E24"));
+    let pk = crate::slhdsa::public_key(&seed).unwrap();
+    assert_eq!(pk, hex("0FE9F62E3BFE273BA8E205BF8B4D8E2487BDF348EE063567C9E4F05FBD7BD7A6"));
+}
+
+#[test]
+fn slhdsa_signatures_are_bound_to_their_context() {
+    let seed = crate::random_bytes(crate::slhdsa::SEED_BYTES);
+    let pk = crate::slhdsa::public_key(&seed).unwrap();
+    let sig = crate::slhdsa::sign(b"message", b"peergos/pointer", &seed).unwrap();
+    assert_eq!(sig.len(), crate::slhdsa::SIGNATURE_BYTES);
+    assert!(crate::slhdsa::verify(&sig, b"message", b"peergos/pointer", &pk));
+    assert!(!crate::slhdsa::verify(&sig, b"message", b"peergos/block", &pk));
+    assert!(!crate::slhdsa::verify(&sig, b"messagf", b"peergos/pointer", &pk));
+}
+
+#[test]
+fn slhdsa_verifies_fips205_vector_with_context() {
+    // ACVP SLH-DSA sigVer, SLH-DSA-SHA2-128f, external pure interface, tcId 1: pk, message, context, signature
+    let lines: Vec<Vec<u8>> = include_str!("testdata/slhdsa_sha2_128f_sigver_tc1.txt").lines().map(hex).collect();
+    assert!(crate::slhdsa::verify(&lines[3], &lines[1], &lines[2], &lines[0]));
+    assert!(!crate::slhdsa::verify(&lines[3], &lines[1], &[], &lines[0]));
+}

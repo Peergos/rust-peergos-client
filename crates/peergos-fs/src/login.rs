@@ -396,20 +396,9 @@ pub async fn fetch_mirror_bat(
     poster: &dyn HttpPoster,
 ) -> Result<Option<peergos_core::auth::BatWithId>> {
     let path = "peergos/v0/bats/getUserBats";
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let req = CborObject::map()
-        .put("p", CborObject::Str(path.to_string()))
-        .put("t", CborObject::Long(now))
-        .build();
-    let auth = to_hex(&identity.secret.sign_message(&req.to_bytes(), peergos_core::SigningDomain::TimeLimited)?);
-    let url = format!(
-        "{path}?username={}&auth={auth}",
-        peergos_core::storage::url_encode(username)
-    );
-    match CborObject::from_bytes(&poster.get(&url).await?)? {
+    let auth = crate::signed_request::sign_request(&identity.secret, path, &[])?;
+    let url = format!("{path}?username={}", peergos_core::storage::url_encode(username));
+    match CborObject::from_bytes(&crate::signed_request::send(poster, &url, "auth", &auth).await?)? {
         CborObject::List(items) => items.last().map(peergos_core::auth::BatWithId::from_cbor).transpose(),
         _ => Ok(None),
     }
@@ -450,7 +439,7 @@ pub async fn change_password(
     // Verify the old password and fetch the current (decrypted) entry points.
     let old_creds = generate_user(username, old_password, &algo)?;
     let entry_points_cbor = get_login_data(poster, username, &old_creds, mfa).await?;
-    let (_, identity, _) = parse_entry_points(&entry_points_cbor)?;
+    let (_, identity, _) = parse_entry_points(&entry_points_cbor, &controller)?;
     let identity = identity.ok_or_else(|| Error::Protocol("No identity key in login data".into()))?;
     let signer = SigningPrivateKeyAndPublicHash::new(controller, identity.secret);
 
@@ -464,12 +453,12 @@ pub async fn change_password(
         .put("e", new_static)
         .put("r", new_creds.login_pub.to_cbor())
         .build();
-    let auth = to_hex(&signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?);
-    let url = format!("{LOGIN_URL}setLogin?username={username}&auth={auth}&local=false");
-    let res = poster.post_unzip(&url, login_data.to_bytes(), 0).await?;
+    let auth = signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?;
+    let res = set_login(poster, username, &login_data, &auth, false).await?;
     if res.first().copied() != Some(1) {
         return Err(Error::Protocol("server rejected the password change".into()));
     }
+    crate::auth_key::revoke_all(username, &signer.secret, poster).await;
     Ok(())
 }
 
@@ -508,10 +497,15 @@ pub async fn mirror_login_data(
         .put("e", new_static)
         .put("r", creds.login_pub.to_cbor())
         .build();
-    let auth = to_hex(&signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?);
-    let url = format!("{LOGIN_URL}setLogin?username={username}&auth={auth}&local=true");
-    let res = poster.post_unzip(&url, login_data.to_bytes(), 0).await?;
+    let auth = signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?;
+    let res = set_login(poster, username, &login_data, &auth, true).await?;
     Ok(res.first().copied() == Some(1))
+}
+
+/// `Account.setLoginData`: the identity's signature can be too big for the url.
+async fn set_login(poster: &dyn HttpPoster, username: &str, login_data: &CborObject, auth: &[u8], local: bool) -> Result<Vec<u8>> {
+    let url = format!("{LOGIN_URL}setLogin?username={username}&local={local}");
+    crate::signed_request::send_with_body(poster, &url, "auth", auth, login_data.to_bytes(), true).await
 }
 
 /// Decrypt a `UserStaticData` (PaddedCipherText) to its `EntryPoints` cbor.
@@ -522,8 +516,12 @@ fn decrypt_entry_points(static_data: &CborObject, root: &SymmetricKey) -> Result
 }
 
 /// Parse the decrypted `EntryPoints` cbor into (entries, identity keypair, boxer).
+/// The identity is the one `controller` names: during a rotation the entry points
+/// hold the new one in `i` and the one being replaced in `p` until the chain names
+/// the new one (`identitySecret`).
 fn parse_entry_points(
     cbor: &CborObject,
+    controller: &PublicKeyHash,
 ) -> Result<(Vec<EntryPoint>, Option<SigningKeyPair>, Option<peergos_core::boxing::BoxingKeyPair>)> {
     let entries = cbor
         .get("e")
@@ -532,7 +530,11 @@ fn parse_entry_points(
         .iter()
         .map(EntryPoint::from_cbor)
         .collect::<Result<Vec<_>>>()?;
-    let identity = cbor.get("i").map(SigningKeyPair::from_cbor).transpose()?;
+    let previous = cbor.get("p").map(SigningKeyPair::from_cbor).transpose()?;
+    let identity = match previous {
+        Some(p) if p.public.hash()? == *controller => Some(p),
+        _ => cbor.get("i").map(SigningKeyPair::from_cbor).transpose()?,
+    };
     let boxer = cbor.get("b").map(peergos_core::boxing::BoxingKeyPair::from_cbor).transpose()?;
     Ok((entries, identity, boxer))
 }
@@ -587,7 +589,7 @@ pub async fn login(
         Some(sd) => (decrypt_entry_points(sd, &creds.root)?, true),
         None => (get_login_data(poster, username, &creds, mfa).await?, false),
     };
-    let (mut entries, identity, boxer) = parse_entry_points(&entry_points_cbor)?;
+    let (mut entries, identity, boxer) = parse_entry_points(&entry_points_cbor, &controller)?;
     let stored_home = follow_moved_home(username, &mut entries, &store, mutable).await;
 
     // The identity signer: derived login key for legacy accounts, otherwise the
@@ -705,9 +707,9 @@ pub(crate) async fn replace_home_entry_point(
         .put("e", new_static)
         .put("r", creds.login_pub.to_cbor())
         .build();
-    let auth = to_hex(&signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?);
-    let url = format!("{LOGIN_URL}setLogin?username={username}&auth={auth}&local=false");
-    if poster.post_unzip(&url, login_data.to_bytes(), 0).await?.first().copied() != Some(1) {
+    let auth = signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?;
+    let res = set_login(poster, username, &login_data, &auth, false).await?;
+    if res.first().copied() != Some(1) {
         return Err(Error::Protocol(format!("Couldn't store the new home entry point for {username}")));
     }
     Ok(())

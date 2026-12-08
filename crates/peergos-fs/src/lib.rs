@@ -6,6 +6,7 @@
 
 pub mod admin;
 pub mod archive;
+pub mod auth_key;
 pub mod account;
 pub mod cache;
 pub mod capability;
@@ -25,6 +26,7 @@ pub mod profile;
 pub mod publish;
 pub mod retrieve;
 mod rotate;
+pub mod signed_request;
 pub mod signup;
 pub mod social;
 pub mod thumbnail;
@@ -313,6 +315,23 @@ pub async fn delete_secret_link(
     Ok(())
 }
 
+/// Whether the identity writer's secret-link CHAMP still holds `label`.
+pub(crate) async fn secret_link_exists(
+    identity: &PublicKeyHash,
+    label: i64,
+    mirror_bat: Option<&BatWithId>,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<bool> {
+    let pointer = mutable.get_pointer_target(identity, identity, store.as_ref()).await?;
+    let Some(wd_cid) = pointer.updated.clone() else { return Ok(false) };
+    let wd = store.get(identity, &wd_cid, None).await?.ok_or_else(|| Error::Protocol("writer data missing".into()))?;
+    let Some(links_root) = wd.get("links").and_then(|c| c.as_link()) else { return Ok(false) };
+    let champ =
+        ChampWrapper::create(identity.clone(), Cid::cast(links_root)?, mirror_bat, store.clone(), identity_key_hasher()).await?;
+    Ok(champ.get(&secret_link_key(label)).await?.is_some())
+}
+
 /// The capabilities the link `label` holds, read from the identity writer's
 /// secret-link CHAMP rather than the server, so an expired link can still be read.
 pub async fn secret_link_capabilities_from_champ(
@@ -488,12 +507,63 @@ pub(crate) async fn retrieve_file_metadata_cached(
     mutable: &dyn MutablePointers,
     cache: &CryptreeCache,
 ) -> Result<(CryptreeNode, FileProperties)> {
-    let root = open_writer_root(cap, &store, mutable).await?;
-    let node = fetch_chunk_node_verified(cap, &root, &cap.map_key, &cap.bat, &store, cache)
-        .await?
-        .ok_or_else(|| Error::Protocol("map key not found in tree".into()))?;
-    let properties = node.get_properties(&cap.r_base_key)?;
+    let (_, node, properties) = retrieve_following_successors(cap, &store, mutable, cache).await?;
     Ok((node, properties))
+}
+
+/// How many moves of a writing space a cap is followed through. A limit, as a writer's
+/// key holder could name any writer its successor, including one leading back to it.
+const MAX_SUCCESSORS: usize = 3;
+
+/// The writer a retired writer's writing space has moved to, if it names one
+/// (`WriterData.successor`). A move keeps each node's map key, BAT and keys, so a cap
+/// that misses under the old writer is good under the new one.
+pub(crate) async fn writer_successor(
+    owner: &PublicKeyHash,
+    writer: &PublicKeyHash,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Option<PublicKeyHash>> {
+    let Some(wd_cid) = mutable.get_pointer_target(owner, writer, store.as_ref()).await?.updated else {
+        return Ok(None);
+    };
+    let Some(wd) = store.get(owner, &wd_cid, None).await? else {
+        return Ok(None);
+    };
+    wd.get("next").map(PublicKeyHash::from_cbor).transpose()
+}
+
+/// Whether a writer has a tree to look in: a successor never written to, or gone, isn't followed.
+async fn has_tree(owner: &PublicKeyHash, writer: &PublicKeyHash, store: &Arc<dyn ContentAddressedStorage>, mutable: &dyn MutablePointers) -> bool {
+    let Ok(target) = mutable.get_pointer_target(owner, writer, store.as_ref()).await else { return false };
+    let Some(wd_cid) = target.updated else { return false };
+    matches!(store.get(owner, &wd_cid, None).await, Ok(Some(wd)) if wd.get("tree").is_some())
+}
+
+/// A cap's node, looked for under the writers its writer's space has moved to when it
+/// misses there. Returns the cap it was found under.
+pub(crate) async fn retrieve_following_successors(
+    cap: &AbsoluteCapability,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+    cache: &CryptreeCache,
+) -> Result<(AbsoluteCapability, CryptreeNode, FileProperties)> {
+    let mut cap = cap.clone();
+    for remaining in (0..=MAX_SUCCESSORS).rev() {
+        let root = open_writer_root(&cap, store, mutable).await?;
+        if let Some(node) = fetch_chunk_node_verified(&cap, &root, &cap.map_key, &cap.bat, store, cache).await? {
+            let properties = node.get_properties(&cap.r_base_key)?;
+            return Ok((cap, node, properties));
+        }
+        if remaining == 0 {
+            break;
+        }
+        match writer_successor(&cap.owner, &cap.writer, store, mutable).await? {
+            Some(next) if has_tree(&cap.owner, &next, store, mutable).await => cap = AbsoluteCapability { writer: next, ..cap },
+            _ => break,
+        }
+    }
+    Err(Error::Protocol("map key not found in tree".into()))
 }
 
 /// Reconstruct the absolute path (`/username/a/b/name`) of the file/dir `cap`
@@ -854,9 +924,27 @@ pub(crate) async fn retrieve_all_metadata_cached(
     }
     let mut retrieved = Vec::new();
     let mut absent = Vec::new();
-    for (_writer, group) in by_writer {
-        let (r, a) = retrieve_all_metadata_single_writer(&group, &store, mutable, cache).await?;
+    for (writer, group) in by_writer {
+        let (r, mut a) = retrieve_all_metadata_single_writer(&group, &store, mutable, cache).await?;
         retrieved.extend(r);
+        // what misses under a retired writer is looked for where its space moved
+        let mut current = writer;
+        for _ in 0..MAX_SUCCESSORS {
+            if a.is_empty() {
+                break;
+            }
+            let owner = a[0].owner.clone();
+            let next = match writer_successor(&owner, &current, &store, mutable).await? {
+                Some(n) if has_tree(&owner, &n, &store, mutable).await => n,
+                _ => break,
+            };
+            let moved: Vec<AbsoluteCapability> = a.iter().map(|c| AbsoluteCapability { writer: next.clone(), ..c.clone() }).collect();
+            let (r2, a2) = retrieve_all_metadata_single_writer(&moved, &store, mutable, cache).await?;
+            retrieved.extend(r2);
+            let original = a.first().map(|c| c.writer.clone()).unwrap_or(next.clone());
+            a = a2.into_iter().map(|c| AbsoluteCapability { writer: original.clone(), ..c }).collect();
+            current = next;
+        }
         absent.extend(a);
     }
     Ok((retrieved, absent))
@@ -4336,10 +4424,12 @@ pub async fn upload_subtree(
         // Pre-load the directory's existing children ONCE, so we can skip files
         // whose content is unchanged without a per-file lookup (Java's fast path).
         let existing = list_directory(&dir_cap, bstore.clone(), bmutable.as_ref()).await?;
-        let existing_hash: std::collections::HashMap<String, hashtree::RootHash> = if existing.is_empty() {
+        // only the children being uploaded over need their metadata
+        let uploading: std::collections::HashSet<&str> = folder.files.iter().map(|f| f.name.as_str()).collect();
+        let caps: Vec<_> = existing.iter().filter(|e| uploading.contains(e.name.as_str())).map(|e| e.cap.clone()).collect();
+        let existing_hash: std::collections::HashMap<String, hashtree::RootHash> = if caps.is_empty() {
             std::collections::HashMap::new()
         } else {
-            let caps: Vec<_> = existing.iter().map(|e| e.cap.clone()).collect();
             let (retrieved, _) = retrieve_all_metadata(&caps, bstore.clone(), bmutable.as_ref()).await?;
             retrieved
                 .into_iter()

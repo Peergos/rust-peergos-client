@@ -44,6 +44,7 @@ pub struct MockServer {
     /// Whether `bulk/commit` and `block/put/bulk/v2` exist, so a client's fallback
     /// for an older server can be tested.
     bulk_endpoints: Arc<AtomicBool>,
+    auth_keys: Arc<AtomicBool>,
     /// The path of every request, in order.
     requests: Arc<Mutex<Vec<String>>>,
     /// How many `bulk/commit` calls carried no pointer update: the early parts of a
@@ -58,6 +59,7 @@ struct Account {
     identity: PublicKeyHash,
     login: CborObject,
     bats: Vec<CborObject>,
+    chain: Vec<CborObject>,
 }
 
 impl Default for MockServer {
@@ -77,6 +79,7 @@ impl MockServer {
             // client's `Cid::decode_peer_id`.
             server_id: build_cid(vec![7u8; 32], false).expect("server id"),
             bulk_endpoints: Arc::new(AtomicBool::new(true)),
+            auth_keys: Arc::new(AtomicBool::new(true)),
             requests: Arc::new(Mutex::new(Vec::new())),
             blocks_only_commits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -86,6 +89,12 @@ impl MockServer {
     /// predates them does.
     pub fn disable_bulk_endpoints(&self) {
         self.bulk_endpoints.store(false, Ordering::SeqCst);
+    }
+
+    /// Answer `registerAuthKey` with a 404, as a server that can't take an SLH-DSA
+    /// identity's signatures does.
+    pub fn set_auth_keys(&self, enabled: bool) {
+        self.auth_keys.store(enabled, Ordering::SeqCst);
     }
 
     /// How many requests have been made to `path` (e.g. `api/v0/bulk/commit`).
@@ -292,7 +301,15 @@ impl MockServer {
                         .ok_or_else(|| Error::Protocol("claim chain missing owner".into()))?,
                 )?;
                 self.apply_oplog(&identity, &username, &oplog).await?;
+                if let Some(a) = self.accounts.lock().unwrap().get_mut(&username) {
+                    a.chain = vec![CborObject::from_bytes(&chain)?];
+                }
                 Ok(vec![1]) // readBoolean = success
+            }
+            "getChain" => {
+                let username = Reader::new(&body).string()?;
+                let chain = self.accounts.lock().unwrap().get(&username).map(|a| a.chain.clone()).unwrap_or_default();
+                Ok(CborObject::List(chain).to_bytes())
             }
             "getPublicKey" => {
                 // body = serialize_string(username); response [bool][len BE][cbor].
@@ -342,7 +359,7 @@ impl MockServer {
         self.accounts
             .lock()
             .unwrap()
-            .insert(username.to_string(), Account { identity: identity.clone(), login, bats });
+            .insert(username.to_string(), Account { identity: identity.clone(), login, bats, chain: Vec::new() });
         Ok(())
     }
 
@@ -359,7 +376,16 @@ impl MockServer {
                 Ok(CborObject::map().put("a", CborObject::Boolean(true)).put("r", login).build().to_bytes())
             }
             "setLogin" => {
-                // body = LoginData `{u: username, e: UserStaticData, r: login_pub}`.
+                // body = LoginData `{u: username, e: UserStaticData, r: login_pub}`, wrapped
+                // as `{a: auth, b: body}` when the auth was too big for the url.
+                let body = match q.get("auth") {
+                    Some(_) => body,
+                    None => CborObject::from_bytes(&body)?
+                        .get("b")
+                        .and_then(|b| b.as_bytes())
+                        .map(|b| b.to_vec())
+                        .ok_or_else(|| Error::Http("status 400: setLogin without auth".into()))?,
+                };
                 let data = CborObject::from_bytes(&body)?;
                 let username = data.get("u").and_then(|c| c.as_string()).unwrap_or_default().to_string();
                 let new_static = data.get("e").cloned().unwrap_or(CborObject::Null);
@@ -372,6 +398,8 @@ impl MockServer {
                     None => Err(Error::Http("status 404: no such user".into())),
                 }
             }
+            // as a home server new enough to take body-carried signatures
+            "registerAuthKey" if self.auth_keys.load(Ordering::SeqCst) => Ok(CborObject::Boolean(true).to_bytes()),
             other => Err(Error::Http(format!("status 404: mock login has no route for {other}"))),
         }
     }
@@ -941,11 +969,13 @@ fn pkh_key(pkh: &PublicKeyHash) -> Vec<u8> {
     pkh.to_string().into_bytes()
 }
 
-/// How long `writer`'s signatures are: Ed25519 keys are inlined in their hash,
+/// How long `writer`'s signatures are: Ed25519 and SLH-DSA keys are inlined in their hash,
 /// composite ones are named by the sha256 of their block.
 fn sig_len(writer: &PublicKeyHash) -> usize {
-    if writer.is_identity() {
+    if writer.is_ed25519() {
         64
+    } else if writer.is_identity() {
+        peergos_core::keys::MAX_SIGNATURE_BYTES
     } else {
         HYBRID_SIGNATURE_BYTES
     }

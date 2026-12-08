@@ -174,6 +174,26 @@ impl ContentAddressedStorage for OpLogStore {
             .map(|(block, sig)| self.record_block(writer, &sig, block, true))
             .collect())
     }
+    // The server stores signup's blocks under their own hashes without checking a
+    // signature, and an SLH-DSA identity's would add 17 KB a block.
+    async fn put_batch(
+        &self,
+        _owner: &PublicKeyHash,
+        signer: &SigningPrivateKeyAndPublicHash,
+        blocks: Vec<Vec<u8>>,
+        _tid: &TransactionId,
+    ) -> Result<Vec<Cid>> {
+        Ok(blocks.into_iter().map(|b| self.record_block(&signer.public_key_hash, &[], b, false)).collect())
+    }
+    async fn put_raw_batch(
+        &self,
+        _owner: &PublicKeyHash,
+        signer: &SigningPrivateKeyAndPublicHash,
+        blocks: Vec<Vec<u8>>,
+        _tid: &TransactionId,
+    ) -> Result<Vec<Cid>> {
+        Ok(blocks.into_iter().map(|b| self.record_block(&signer.public_key_hash, &[], b, true)).collect())
+    }
     async fn get_size(&self, _owner: &PublicKeyHash, _block: &peergos_multiformats::Multihash) -> Result<Option<u64>> {
         Ok(None)
     }
@@ -224,18 +244,6 @@ pub(crate) fn serialize_bytes(out: &mut Vec<u8>, b: &[u8]) {
 pub(crate) fn serialize_string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.chars().count() as u32).to_be_bytes());
     out.extend_from_slice(s.as_bytes());
-}
-
-/// A random ed25519 signing keypair with an inline (identity-multihash) key hash.
-fn random_signer() -> Result<(SigningKeyPair, SigningPrivateKeyAndPublicHash)> {
-    let (public, secret64) = keypair_from_seed(&random_bytes(32))?;
-    let pair = SigningKeyPair {
-        public: PublicSigningKey::new(public.to_vec()),
-        secret: peergos_core::keys::SecretSigningKey::new(secret64.to_vec()),
-    };
-    let hash = PublicKeyHash::identity(pair.public.serialize())?;
-    let priv_hash = SigningPrivateKeyAndPublicHash::new(hash, pair.secret.clone());
-    Ok((pair, priv_hash))
 }
 
 /// Build the default `ScryptGenerator` cbor (memory 17, output 64 → post-quantum
@@ -396,8 +404,8 @@ pub async fn signup(
     let login_pub = PublicSigningKey::new(login_public.to_vec());
     let root_key = SymmetricKey::new(key_bytes[32..64].to_vec(), false)?;
 
-    // The identity is a fresh random signing keypair (inline hash).
-    let (identity_pair, identity) = random_signer()?;
+    let identity_pair = SigningKeyPair::random_identity()?;
+    let identity = identity_pair.to_private_and_hash()?;
     let identity_hash = identity.public_key_hash.clone();
 
     // A fresh hybrid Curve25519+ML-KEM-1024 boxing keypair; its (large) public
@@ -560,7 +568,7 @@ pub async fn signup(
 
     // --- 4. The mirror BAT ----------------------------------------------------
     let bat_with_id = BatWithId::new(mirror.clone(), mirror_id.id.clone())?;
-    let bat_auth = sign_time_limited(&identity, BATS_ADD_PATH)?;
+    let bat_auth = crate::signed_request::sign_request(&identity.secret, BATS_ADD_PATH, &[("batid", &mirror_id.id.to_string())])?;
     oplog.set_mirror_bat(bat_with_id.to_cbor(), bat_auth);
 
     // --- 5. The special directories -------------------------------------------
@@ -602,19 +610,6 @@ fn hex(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02x}"));
     }
     s
-}
-
-/// Sign a `TimeLimitedClient.SignedRequest{path, now}` with `identity` (attached).
-pub(crate) fn sign_time_limited(identity: &SigningPrivateKeyAndPublicHash, path: &str) -> Result<Vec<u8>> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let req = CborObject::map()
-        .put("p", CborObject::Str(path.to_string()))
-        .put("t", CborObject::Long(now))
-        .build();
-    identity.secret.sign_message(&req.to_bytes(), peergos_core::SigningDomain::SpaceRequest)
 }
 
 /// POST the signup log to `core/signup`. Returns `Ok(None)` on success, or

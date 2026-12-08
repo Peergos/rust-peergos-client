@@ -914,3 +914,17 @@ async fn hybrid_keys_are_stored_as_blocks() {
     let ed = SigningKeyPair::random().unwrap();
     assert!(put_signing_key(&store, &owner, &parent, &ed.public, &tid).await.unwrap().is_identity());
 }
+
+#[test]
+fn slhdsa_identity_keys() {
+    let pair = SigningKeyPair::random_slhdsa().unwrap();
+    let hash = pair.public.hash().unwrap();
+    assert!(hash.is_identity() && !hash.is_ed25519());
+    assert!(SigningKeyPair::random().unwrap().public.hash().unwrap().is_ed25519());
+    assert_eq!(SigningKeyPair::from_cbor(&pair.to_cbor()).unwrap(), pair);
+
+    let signed = pair.secret.sign_message(b"hello", SigningDomain::TimeLimited).unwrap();
+    assert_eq!(signed.len(), crate::keys::MAX_SIGNATURE_BYTES + 5);
+    assert_eq!(pair.public.unsign_message(&signed, SigningDomain::TimeLimited).unwrap(), b"hello");
+    assert!(pair.public.unsign_message(&signed, SigningDomain::Login).is_err());
+}

@@ -3,7 +3,7 @@
 
 use crate::error::{Error, Result};
 use peergos_cbor::{CborObject, Cborable};
-use peergos_crypto::{mldsa, sign};
+use peergos_crypto::{mldsa, sign, slhdsa};
 use peergos_multiformats::{Cid, Codec, MultihashType, CID_V1};
 
 pub const ED25519: i64 = 0x1;
@@ -35,6 +35,15 @@ impl PublicKeyHash {
         self.target.multihash.is_identity()
     }
 
+    /// Whether this inlines an Ed25519 key, as opposed to an SLH-DSA one or a hash.
+    pub fn is_ed25519(&self) -> bool {
+        self.is_identity()
+            && CborObject::from_bytes(self.target.multihash.get_hash())
+                .ok()
+                .and_then(|c| c.as_list().and_then(|l| l.first().and_then(|t| t.as_long())))
+                == Some(ED25519)
+    }
+
     pub fn from_cbor(cbor: &CborObject) -> Result<PublicKeyHash> {
         match cbor.as_link() {
             Some(bytes) => PublicKeyHash::new(Cid::cast(bytes)?),
@@ -56,6 +65,21 @@ impl std::fmt::Display for PublicKeyHash {
 }
 
 pub const HYBRID_ED25519_MLDSA: i64 = 0x2;
+pub const SLHDSA_SHA2_128F: i64 = 0x3;
+
+/// The largest signature of any key type: SLH-DSA's.
+pub const MAX_SIGNATURE_BYTES: usize = slhdsa::SIGNATURE_BYTES;
+
+/// Whether new identities get SLH-DSA-SHA2-128f keys, as `SigningKeyPair.SLHDSA_IDENTITIES`.
+static SLHDSA_IDENTITIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn slhdsa_identities() -> bool {
+    SLHDSA_IDENTITIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_slhdsa_identities(enabled: bool) {
+    SLHDSA_IDENTITIES.store(enabled, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Whether new non-identity writers get composite Ed25519 + ML-DSA-44 keys, as
 /// `SigningKeyPair.HYBRID_WRITERS`.
@@ -95,6 +119,7 @@ pub enum SigningDomain {
     Login,
     IdentityLink,
     FollowRequestRemoval,
+    AuthKey,
 }
 
 impl SigningDomain {
@@ -141,6 +166,7 @@ impl SigningDomain {
             SigningDomain::Login => "login",
             SigningDomain::IdentityLink => "identity-link",
             SigningDomain::FollowRequestRemoval => "follow-request-removal",
+            SigningDomain::AuthKey => "auth-key",
         }
     }
 }
@@ -163,6 +189,8 @@ fn domain_separated(message: &[u8], domain: SigningDomain) -> Vec<u8> {
 pub enum PublicSigningKey {
     Ed25519(Vec<u8>),
     Hybrid { ed25519: Vec<u8>, mldsa: Vec<u8> },
+    /// SLH-DSA-SHA2-128f, for identities. The signing domain is the FIPS 205 context.
+    Slhdsa(Vec<u8>),
 }
 
 impl PublicSigningKey {
@@ -174,15 +202,16 @@ impl PublicSigningKey {
         match self {
             PublicSigningKey::Ed25519(_) => ED25519,
             PublicSigningKey::Hybrid { .. } => HYBRID_ED25519_MLDSA,
+            PublicSigningKey::Slhdsa(_) => SLHDSA_SHA2_128F,
         }
     }
 
-    /// `ContentAddressedStorage.hashKey`: Ed25519 keys are inlined in an identity
-    /// multihash, any other is named by the sha256 of its block.
+    /// `ContentAddressedStorage.hashKey`: Ed25519 and SLH-DSA keys are inlined in an
+    /// identity multihash, any other is named by the sha256 of its block.
     pub fn hash(&self) -> Result<PublicKeyHash> {
         let raw = self.serialize();
         match self {
-            PublicSigningKey::Ed25519(_) => PublicKeyHash::identity(raw),
+            PublicSigningKey::Ed25519(_) | PublicSigningKey::Slhdsa(_) => PublicKeyHash::identity(raw),
             PublicSigningKey::Hybrid { .. } => PublicKeyHash::new(Cid::new(
                 CID_V1,
                 Codec::DagCbor,
@@ -207,6 +236,16 @@ impl PublicSigningKey {
                 ed_signed.extend_from_slice(&separated);
                 sign::crypto_sign_open(&ed_signed, ed25519)?;
                 if !mldsa::verify(mldsa_sig, &separated, mpk) {
+                    return Err(Error::Crypto("Invalid signature".into()));
+                }
+                Ok(message.to_vec())
+            }
+            PublicSigningKey::Slhdsa(pk) => {
+                if signed.len() < slhdsa::SIGNATURE_BYTES {
+                    return Err(Error::Crypto("Invalid signature".into()));
+                }
+                let (sig, message) = signed.split_at(slhdsa::SIGNATURE_BYTES);
+                if !slhdsa::verify(sig, message, domain.label().as_bytes(), pk) {
                     return Err(Error::Crypto("Invalid signature".into()));
                 }
                 Ok(message.to_vec())
@@ -238,6 +277,16 @@ impl PublicSigningKey {
                 }
                 Ok(PublicSigningKey::Hybrid { ed25519, mldsa })
             }
+            Some(SLHDSA_SHA2_128F) => {
+                let key = list
+                    .get(1)
+                    .and_then(|c| c.as_bytes())
+                    .ok_or_else(|| Error::Cbor("missing SLH-DSA public key bytes".into()))?;
+                if key.len() != slhdsa::PUBLIC_KEY_BYTES {
+                    return Err(Error::Cbor(format!("Invalid SLH-DSA public key size: {}", key.len())));
+                }
+                Ok(PublicSigningKey::Slhdsa(key.to_vec()))
+            }
             Some(ED25519) | None => {
                 let key = list
                     .get(1)
@@ -263,6 +312,9 @@ impl Cborable for PublicSigningKey {
                     .put("m", CborObject::ByteString(mldsa.clone()))
                     .build(),
             ]),
+            PublicSigningKey::Slhdsa(pk) => {
+                CborObject::List(vec![CborObject::Long(SLHDSA_SHA2_128F), CborObject::ByteString(pk.clone())])
+            }
         }
     }
 }
@@ -274,6 +326,8 @@ impl Cborable for PublicSigningKey {
 pub enum SecretSigningKey {
     Ed25519(Vec<u8>),
     Hybrid { ed25519: Vec<u8>, mldsa_seed: Vec<u8> },
+    /// The 48 byte seed SK.seed || SK.prf || PK.seed.
+    Slhdsa(Vec<u8>),
 }
 
 impl SecretSigningKey {
@@ -302,6 +356,15 @@ impl SecretSigningKey {
                 sig.extend_from_slice(&mldsa::sign(&separated, mldsa_seed)?);
                 Ok(sig)
             }
+            SecretSigningKey::Slhdsa(seed) => Ok(slhdsa::sign(message, domain.label().as_bytes(), seed)?),
+        }
+    }
+
+    pub fn key_type(&self) -> i64 {
+        match self {
+            SecretSigningKey::Ed25519(_) => ED25519,
+            SecretSigningKey::Hybrid { .. } => HYBRID_ED25519_MLDSA,
+            SecretSigningKey::Slhdsa(_) => SLHDSA_SHA2_128F,
         }
     }
 
@@ -329,6 +392,16 @@ impl SecretSigningKey {
                 }
                 Ok(SecretSigningKey::Hybrid { ed25519, mldsa_seed })
             }
+            Some(SLHDSA_SHA2_128F) => {
+                let seed = list
+                    .get(1)
+                    .and_then(|c| c.as_bytes())
+                    .ok_or_else(|| Error::Cbor("missing SLH-DSA seed".into()))?;
+                if seed.len() != slhdsa::SEED_BYTES {
+                    return Err(Error::Cbor(format!("Invalid SLH-DSA seed size: {}", seed.len())));
+                }
+                Ok(SecretSigningKey::Slhdsa(seed.to_vec()))
+            }
             Some(ED25519) | None => {
                 let key = list
                     .get(1)
@@ -354,6 +427,9 @@ impl Cborable for SecretSigningKey {
                     .put("m", CborObject::ByteString(mldsa_seed.clone()))
                     .build(),
             ]),
+            SecretSigningKey::Slhdsa(seed) => {
+                CborObject::List(vec![CborObject::Long(SLHDSA_SHA2_128F), CborObject::ByteString(seed.clone())])
+            }
         }
     }
 }
@@ -487,6 +563,21 @@ impl SigningKeyPair {
             public: PublicSigningKey::Hybrid { ed25519: ed_pub, mldsa: mldsa::public_key(&seed)? },
             secret: SecretSigningKey::Hybrid { ed25519: ed_sec, mldsa_seed: seed },
         })
+    }
+
+    /// `SigningKeyPair.randomSlhdsa` — an SLH-DSA-SHA2-128f key, for identities.
+    pub fn random_slhdsa() -> Result<SigningKeyPair> {
+        let seed = peergos_crypto::random_bytes(slhdsa::SEED_BYTES);
+        Ok(SigningKeyPair { public: PublicSigningKey::Slhdsa(slhdsa::public_key(&seed)?), secret: SecretSigningKey::Slhdsa(seed) })
+    }
+
+    /// `SigningKeyPair.randomIdentity` — a key for a new identity.
+    pub fn random_identity() -> Result<SigningKeyPair> {
+        if slhdsa_identities() {
+            SigningKeyPair::random_slhdsa()
+        } else {
+            SigningKeyPair::random()
+        }
     }
 
     /// `SigningKeyPair.randomWriter` — a key for a new non-identity writer.

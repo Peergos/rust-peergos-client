@@ -7,29 +7,21 @@ use peergos_core::error::{Error, Result};
 use peergos_core::storage::url_encode;
 use peergos_core::HttpPoster;
 use peergos_multiformats::Cid;
+use crate::signed_request::{send, sign_request};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ADMIN_URL: &str = "peergos/v0/admin/";
-
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 fn now_millis() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn signed_now(secret: &peergos_core::keys::SecretSigningKey) -> Result<String> {
-    Ok(to_hex(&secret.sign_message(&CborObject::Long(now_millis()).to_bytes(), peergos_core::SigningDomain::TimeLimited)?))
+fn signed_now(secret: &peergos_core::keys::SecretSigningKey) -> Result<Vec<u8>> {
+    secret.sign_message(&CborObject::Long(now_millis()).to_bytes(), peergos_core::SigningDomain::TimeLimited)
 }
 
-/// A `TimeLimitedClient.SignedRequest` for `ADMIN_URL + endpoint`.
-fn signed_request(secret: &peergos_core::keys::SecretSigningKey, endpoint: &str) -> Result<String> {
-    let req = CborObject::map()
-        .put("p", CborObject::Str(format!("{ADMIN_URL}{endpoint}")))
-        .put("t", CborObject::Long(now_millis()))
-        .build();
-    Ok(to_hex(&secret.sign_message(&req.to_bytes(), peergos_core::SigningDomain::TimeLimited)?))
+fn signed_request(secret: &peergos_core::keys::SecretSigningKey, endpoint: &str, params: &[(&str, &str)]) -> Result<Vec<u8>> {
+    sign_request(secret, &format!("{ADMIN_URL}{endpoint}"), params)
 }
 
 fn parse_bool(res: &[u8]) -> Result<bool> {
@@ -141,11 +133,11 @@ pub async fn get_pending_space_requests(
 ) -> Result<Vec<LabelledSignedSpaceRequest>> {
     let auth = signed_now(&admin.signer.secret)?;
     let url = format!(
-        "{ADMIN_URL}pending?admin={}&instance={}&auth={auth}",
+        "{ADMIN_URL}pending?admin={}&instance={}",
         url_encode(&admin.identity.to_string()),
         url_encode(&instance.to_string()),
     );
-    let res = poster.get(&url).await?;
+    let res = send(poster, &url, "auth", &auth).await?;
     let cbor = CborObject::from_bytes(&res)?;
     let list = cbor
         .as_list()
@@ -163,13 +155,12 @@ pub async fn approve_space_request(
     poster: &dyn HttpPoster,
 ) -> Result<bool> {
     let signed = admin.signer.secret.sign_message(&request.serialize(), peergos_core::SigningDomain::SpaceRequestApproval)?;
-    let auth = to_hex(&signed);
     let url = format!(
-        "{ADMIN_URL}approve?admin={}&instance={}&req={auth}",
+        "{ADMIN_URL}approve?admin={}&instance={}",
         url_encode(&admin.identity.to_string()),
         url_encode(&instance.to_string()),
     );
-    let res = poster.get(&url).await?;
+    let res = send(poster, &url, "req", &signed).await?;
     CborObject::from_bytes(&res)?
         .as_bool()
         .ok_or_else(|| Error::Protocol("expected a boolean response".into()))
@@ -178,9 +169,9 @@ pub async fn approve_space_request(
 /// Whether the signed-in user is an admin on this server (`isadmin`). Only its
 /// owner may ask, so who the admins are stays hidden.
 pub async fn is_admin(user: &LoggedInUser, poster: &dyn HttpPoster) -> Result<bool> {
-    let auth = signed_request(&user.signer.secret, "isadmin")?;
-    let url = format!("{ADMIN_URL}isadmin?admin={}&auth={auth}", url_encode(&user.identity.to_string()));
-    parse_bool(&poster.get(&url).await?)
+    let auth = signed_request(&user.signer.secret, "isadmin", &[])?;
+    let url = format!("{ADMIN_URL}isadmin?admin={}", url_encode(&user.identity.to_string()));
+    parse_bool(&send(poster, &url, "auth", &auth).await?)
 }
 
 /// Create `count` single use signup tokens (`tokens`): each lets one new user sign
@@ -191,32 +182,28 @@ pub async fn create_signup_tokens(
     count: u32,
     poster: &dyn HttpPoster,
 ) -> Result<Vec<String>> {
-    let auth = signed_request(&admin.signer.secret, "tokens")?;
+    let auth = signed_request(&admin.signer.secret, "tokens", &[("count", &count.to_string())])?;
     let url = format!(
-        "{ADMIN_URL}tokens?admin={}&instance={}&auth={auth}&count={count}",
+        "{ADMIN_URL}tokens?admin={}&instance={}&count={count}",
         url_encode(&admin.identity.to_string()),
         url_encode(&instance.to_string()),
     );
-    parse_strings(&poster.get(&url).await?)
+    parse_strings(&send(poster, &url, "auth", &auth).await?)
 }
 
 /// The signup tokens nobody has used yet (`listtokens`).
 pub async fn list_signup_tokens(admin: &LoggedInUser, poster: &dyn HttpPoster) -> Result<Vec<String>> {
-    let auth = signed_request(&admin.signer.secret, "listtokens")?;
-    let url = format!("{ADMIN_URL}listtokens?admin={}&auth={auth}", url_encode(&admin.identity.to_string()));
-    parse_strings(&poster.get(&url).await?)
+    let auth = signed_request(&admin.signer.secret, "listtokens", &[])?;
+    let url = format!("{ADMIN_URL}listtokens?admin={}", url_encode(&admin.identity.to_string()));
+    parse_strings(&send(poster, &url, "auth", &auth).await?)
 }
 
 /// Withdraw a signup token nobody has used yet (`revoketoken`). Returns whether
 /// there was such a token.
 pub async fn revoke_signup_token(admin: &LoggedInUser, token: &str, poster: &dyn HttpPoster) -> Result<bool> {
-    let auth = signed_request(&admin.signer.secret, &format!("revoketoken/{token}"))?;
-    let url = format!(
-        "{ADMIN_URL}revoketoken?admin={}&token={}&auth={auth}",
-        url_encode(&admin.identity.to_string()),
-        url_encode(token),
-    );
-    parse_bool(&poster.get(&url).await?)
+    let auth = signed_request(&admin.signer.secret, &format!("revoketoken/{token}"), &[])?;
+    let url = format!("{ADMIN_URL}revoketoken?admin={}&token={}", url_encode(&admin.identity.to_string()), url_encode(token));
+    parse_bool(&send(poster, &url, "auth", &auth).await?)
 }
 
 /// A release version `major.minor.patch[-suffix]` (`Version`). A version with a

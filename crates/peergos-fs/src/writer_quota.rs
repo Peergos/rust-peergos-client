@@ -19,18 +19,7 @@ fn now_millis() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// A `TimeLimitedClient.SignedRequest` for `path`.
-fn signed_request(secret: &SecretSigningKey, path: &str) -> Result<String> {
-    let req = CborObject::map()
-        .put("p", CborObject::Str(path.to_string()))
-        .put("t", CborObject::Long(now_millis()))
-        .build();
-    Ok(to_hex(&secret.sign_message(&req.to_bytes(), peergos_core::SigningDomain::TimeLimited)?))
-}
+use crate::signed_request::{send, sign_request};
 
 /// A request, signed by an owner's identity key, to cap the space used by a
 /// writing space and all the writing spaces it owns (`WriterQuotaRequest`). An
@@ -98,12 +87,8 @@ pub async fn set_writer_quota(
 ) -> Result<bool> {
     let req = WriterQuotaRequest::new(identity.public_key_hash.clone(), writer.clone(), bytes)?;
     let signed = identity.secret.sign_message(&req.serialize(), peergos_core::SigningDomain::WriterQuota)?;
-    let url = format!(
-        "{SPACE_USAGE_URL}set-writer-quota?owner={}&req={}",
-        url_encode(&identity.public_key_hash.to_string()),
-        to_hex(&signed)
-    );
-    CborObject::from_bytes(&poster.get(&url).await?)?
+    let url = format!("{SPACE_USAGE_URL}set-writer-quota?owner={}", url_encode(&identity.public_key_hash.to_string()));
+    CborObject::from_bytes(&send(poster, &url, "req", &signed).await?)?
         .as_bool()
         .ok_or_else(|| Error::Protocol("expected a boolean response".into()))
 }
@@ -113,12 +98,9 @@ pub async fn get_writer_quotas(
     identity: &SigningPrivateKeyAndPublicHash,
     poster: &dyn HttpPoster,
 ) -> Result<Vec<WriterUsageInfo>> {
-    let auth = signed_request(&identity.secret, &format!("{SPACE_USAGE_URL}writer-quotas"))?;
-    let url = format!(
-        "{SPACE_USAGE_URL}writer-quotas?owner={}&auth={auth}",
-        url_encode(&identity.public_key_hash.to_string())
-    );
-    CborObject::from_bytes(&poster.get(&url).await?)?
+    let auth = sign_request(&identity.secret, &format!("{SPACE_USAGE_URL}writer-quotas"), &[])?;
+    let url = format!("{SPACE_USAGE_URL}writer-quotas?owner={}", url_encode(&identity.public_key_hash.to_string()));
+    CborObject::from_bytes(&send(poster, &url, "auth", &auth).await?)?
         .as_list()
         .ok_or_else(|| Error::Protocol("expected a CBOR list".into()))?
         .iter()
@@ -134,13 +116,13 @@ pub async fn get_writer_usage(
     signer: &SecretSigningKey,
     poster: &dyn HttpPoster,
 ) -> Result<WriterUsageInfo> {
-    let auth = signed_request(signer, &format!("{SPACE_USAGE_URL}writer-usage/{owner}/{writer}"))?;
+    let auth = sign_request(signer, &format!("{SPACE_USAGE_URL}writer-usage/{owner}/{writer}"), &[])?;
     let url = format!(
-        "{SPACE_USAGE_URL}writer-usage?owner={}&writer={}&auth={auth}",
+        "{SPACE_USAGE_URL}writer-usage?owner={}&writer={}",
         url_encode(&owner.to_string()),
         url_encode(&writer.to_string())
     );
-    WriterUsageInfo::from_cbor(&CborObject::from_bytes(&poster.get(&url).await?)?)
+    WriterUsageInfo::from_cbor(&CborObject::from_bytes(&send(poster, &url, "auth", &auth).await?)?)
 }
 
 impl UserContext {

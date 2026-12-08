@@ -41,7 +41,11 @@ pub async fn start_mirror(
     mirror_bat: &BatWithId,
     signer: &SigningPrivateKeyAndPublicHash,
 ) -> Result<bool> {
-    let auth = crate::signup::sign_time_limited(signer, &format!("{CORE_URL}startMirror"))?;
+    let auth = crate::signed_request::sign_request(
+        &signer.secret,
+        &format!("{CORE_URL}startMirror"),
+        &[("batid", &mirror_bat.id.to_string())],
+    )?;
     // ProofOfWork.MIN_DIFFICULTY is 0, so this is a trivial proof over the username.
     let prefix = peergos_crypto::hash::generate_proof_of_work(0, username.as_bytes());
     let proof = CborObject::map()

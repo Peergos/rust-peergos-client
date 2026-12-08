@@ -139,8 +139,10 @@ impl FileWrapper {
         mutable: Arc<dyn MutablePointers>,
     ) -> Result<FileWrapper> {
         let cache = CryptreeCache::new();
-        let props = crate::retrieve_file_metadata_cached(&cap, store.clone(), mutable.as_ref(), &cache).await?.1;
-        Ok(FileWrapper { name: name.into(), cap, props, signer, path: path.into(), home_cap, mirror_bat: None, store, mutable, cache, sharing: None })
+        let (found, _, props) = crate::retrieve_following_successors(&cap, &store, mutable.as_ref(), &cache).await?;
+        // a signer brought for the old writer can't write where the space now is
+        let signer = if found.writer == cap.writer { signer } else { None };
+        Ok(FileWrapper { name: name.into(), cap: found, props, signer, path: path.into(), home_cap, mirror_bat: None, store, mutable, cache, sharing: None })
     }
 
     // ---- accessors ---------------------------------------------------------
@@ -183,19 +185,8 @@ impl FileWrapper {
     }
 
     async fn wrap_child(&self, e: DirEntry) -> Result<FileWrapper> {
-        let props = crate::retrieve_file_metadata_cached(&e.cap, self.store.clone(), self.mutable.as_ref(), &self.cache).await?.1;
-        let (cap, props) = if props.is_link {
-            let target = crate::list_directory_cached(&e.cap, self.store.clone(), self.mutable.as_ref(), &self.cache)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Protocol("link node has no target".into()))?
-                .cap;
-            let tprops = crate::retrieve_file_metadata_cached(&target, self.store.clone(), self.mutable.as_ref(), &self.cache).await?.1;
-            (target, tprops)
-        } else {
-            (e.cap, props)
-        };
+        let (found, _, props) = crate::retrieve_following_successors(&e.cap, &self.store, self.mutable.as_ref(), &self.cache).await?;
+        let (cap, props) = follow_links(found, props, &self.store, self.mutable.as_ref(), &self.cache).await?;
         let signer = self.signer_for(&cap).await;
         Ok(FileWrapper {
             path: join(&self.path, &e.name),
@@ -220,18 +211,9 @@ impl FileWrapper {
         mutable: Arc<dyn MutablePointers>,
     ) -> Result<FileWrapper> {
         let cache = CryptreeCache::new();
-        let mut props = crate::retrieve_file_metadata_cached(&cap, store.clone(), mutable.as_ref(), &cache).await?.1;
-        let mut cap = cap;
+        let (cap, _, props) = crate::retrieve_following_successors(&cap, &store, mutable.as_ref(), &cache).await?;
         // A writable link member is the link node (Java `getLinkPointer`); the signer is on its target.
-        if props.is_link {
-            cap = crate::list_directory_cached(&cap, store.clone(), mutable.as_ref(), &cache)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Protocol("link node has no target".into()))?
-                .cap;
-            props = crate::retrieve_file_metadata_cached(&cap, store.clone(), mutable.as_ref(), &cache).await?.1;
-        }
+        let (cap, props) = follow_links(cap, props, &store, mutable.as_ref(), &cache).await?;
         let signer = crate::recover_signer(&cap, store.clone(), mutable.as_ref()).await.ok();
         let name = props.name.clone();
         Ok(FileWrapper { name, cap, props, signer, path: String::new(), home_cap: None, mirror_bat: None, store, mutable, cache, sharing: None })
@@ -700,4 +682,29 @@ impl std::fmt::Debug for FileWrapper {
             .field("writable", &self.cap.is_writable())
             .finish()
     }
+}
+
+/// The final target of a link node. A space moved after it was linked to leaves a link
+/// at its old root, so a link can lead to another link.
+async fn follow_links(
+    mut cap: AbsoluteCapability,
+    mut props: FileProperties,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+    cache: &CryptreeCache,
+) -> Result<(AbsoluteCapability, FileProperties)> {
+    let mut seen = std::collections::HashSet::new();
+    while props.is_link {
+        if !seen.insert(cap.map_key.clone()) {
+            return Err(Error::Protocol("link cycle".into()));
+        }
+        cap = crate::list_directory_cached(&cap, store.clone(), mutable, cache)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Protocol("link node has no target".into()))?
+            .cap;
+        (cap, _, props) = crate::retrieve_following_successors(&cap, store, mutable, cache).await?;
+    }
+    Ok((cap, props))
 }

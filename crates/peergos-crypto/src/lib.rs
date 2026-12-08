@@ -12,6 +12,7 @@ pub mod boxing;
 pub mod hash;
 pub mod mldsa;
 pub mod sign;
+pub mod slhdsa;
 pub mod symmetric;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
