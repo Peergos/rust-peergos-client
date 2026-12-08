@@ -610,13 +610,23 @@ impl FileWrapper {
         .await
     }
 
-    /// Remove a child (file or directory) from this directory (`remove`).
+    /// Remove a child (file or directory) from this directory, and forget who it was
+    /// shared with (`remove`), in one commit.
     pub async fn remove_child(&self, name: &str) -> Result<()> {
         // Resolve the child first so we can drop its own cache entry (it is removed,
         // not merely re-keyed) along with this directory's node. Best-effort.
         let child_key = self.child(name).await.ok().flatten().map(|c| c.cap.map_key.clone());
         let prior = self.writer_root().await;
-        crate::delete_child(&self.cap, name, self.signer.clone(), self.mirror_bat.as_ref(), self.store.clone(), self.mutable.as_ref()).await?;
+        let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
+        net.disable_commits();
+        let store: Arc<dyn ContentAddressedStorage> = net.storage();
+        let mutable: Arc<dyn MutablePointers> = net.pointers();
+        crate::delete_child(&self.cap, name, self.signer.clone(), self.mirror_bat.as_ref(), store.clone(), mutable.as_ref()).await?;
+        if let Some(s) = &self.sharing {
+            let path = s.home_relative(&join(&self.path, name));
+            crate::UserContext::for_user(s.user.clone(), &s.poster, &store, &mutable).forget_shares(&path).await?;
+        }
+        net.commit_atomically(&self.cap.owner).await?;
         let mut changed: Vec<&[u8]> = vec![&self.cap.map_key];
         if let Some(k) = &child_key {
             changed.push(k);

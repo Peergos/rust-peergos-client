@@ -2228,6 +2228,29 @@ pub(crate) async fn clear_shared_with(
     Ok(())
 }
 
+/// The secret links recorded for home-relative `path` and everything below it, once each.
+pub(crate) async fn links_at_or_below(
+    user: &LoggedInUser,
+    path: &str,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Vec<LinkProperties>> {
+    let (mut dir, name) = split_path(path);
+    if find_cache_dir(user, &dir, &store, mutable).await?.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut links = get_links(user, path, store.clone(), mutable).await?;
+    dir.push(name);
+    if let Some(cache) = find_cache_dir(user, &dir, &store, mutable).await? {
+        for (_, state) in cache_states_below(&cache, &store, mutable).await? {
+            links.extend(state.links.into_values().flatten());
+        }
+    }
+    let mut labels = BTreeSet::new();
+    links.retain(|l| labels.insert(l.label));
+    Ok(links)
+}
+
 /// The secret links recorded for the file at home-relative `path`.
 pub async fn get_links(
     user: &LoggedInUser,

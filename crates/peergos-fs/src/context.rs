@@ -1318,8 +1318,8 @@ impl UserContext {
     }
 
     /// Ensure the item at `path` is in its own writing space, so a writable link or
-    /// share can be granted to it. If it moves, every existing share and link to it
-    /// is re-sent to the new capability.
+    /// share can be granted to it. If it moves, so does everything in it, so every
+    /// existing share and link to any of it is re-sent.
     async fn split_into_own_writing_space(&self, path: &str) -> Result<AbsoluteCapability> {
         let Some(_paused) = self.mutable.pause_commits() else {
             // not buffered yet
@@ -1358,7 +1358,7 @@ impl UserContext {
             ));
         }
         if writable_cap.writer != before {
-            self.reshare_all_shares_and_links(path).await?;
+            self.reshare_all_shares_and_links_recursive(path).await?;
         }
         Ok(writable_cap)
     }
@@ -1690,19 +1690,39 @@ impl UserContext {
         Ok(())
     }
 
-    /// After a target's keys rotate, re-send every recorded read/write share and
-    /// re-mint every recorded secret link so they point at the new capability
-    /// (Java `reSendAllSharesAndLinksRecursive` → `reshareAndUpdateLinks`).
-    async fn reshare_all_shares_and_links(&self, path: &str) -> Result<()> {
-        self.reshare_with(path, &mut std::collections::HashSet::new()).await
+    /// Forget who home-relative `path` and everything below it was shared with, once it's
+    /// deleted, so they aren't sent whatever is put there next. It's taken out of any links,
+    /// and those with nothing left in them are deleted. `FileWrapper.remove` deletes them
+    /// all, but then what else was in them couldn't be revoked by deleting the link.
+    pub(crate) async fn forget_shares(&self, path: &str) -> Result<()> {
+        let user = self.require_user()?;
+        let prefix = format!("{path}/");
+        for link in crate::social::links_at_or_below(user, path, self.store.clone(), self.mutable.as_ref()).await? {
+            let elsewhere: Vec<String> = link
+                .members
+                .iter()
+                .filter_map(|m| self.home_relative(&m.path).ok())
+                .filter(|p| p != path && !p.starts_with(&prefix))
+                .collect();
+            let left = if elsewhere.is_empty() { Vec::new() } else { self.link_members(&link).await? };
+            if left.is_empty() {
+                self.forget_secret_link(link.label, &elsewhere).await?;
+            } else {
+                let paths: Vec<String> = left.iter().map(|m| m.path.clone()).collect();
+                let writable = left.into_iter().filter(|m| m.writable).map(|m| m.path).collect();
+                self.mint_link(&paths, &writable, link).await?;
+            }
+        }
+        crate::social::clear_shared_with(user, path, self.store.clone(), self.mutable.as_ref()).await
     }
 
-    /// [`Self::reshare_all_shares_and_links`] for `path` and everything shared below
-    /// it, whose keys a rotation of `path` changed too. A link is sent once, however
-    /// many of its members are below.
+    /// After the capabilities of `path` and everything below it change, re-send every
+    /// recorded read/write share of them, and re-mint every recorded secret link, so
+    /// they point at the new ones (`reSendAllSharesAndLinksRecursive`). A link is sent
+    /// once, however many of its members are below.
     pub(crate) async fn reshare_all_shares_and_links_recursive(&self, path: &str) -> Result<()> {
         let user = self.require_user()?;
-        let trimmed = path.trim_matches('/');
+        let trimmed = path.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/");
         let prefix = format!("{trimmed}/");
         let mut targets: Vec<String> = Vec::new();
         for (dir, state) in crate::get_all_shares(user, self.store.clone(), self.mutable.as_ref()).await? {

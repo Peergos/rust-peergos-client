@@ -5650,3 +5650,152 @@ async fn shared_with_records_follow_renames_and_moves() {
     assert!(state("w/papers").await.read_shares().get("a.txt").is_none());
     assert!(state("").await.read_shares().get("a.txt").is_none());
 }
+
+/// Granting write access to a folder moves everything in it to another writing space, which
+/// mustn't break what's already been shared from inside it.
+#[tokio::test]
+async fn share_inside_folder_survives_granting_write_access() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    for (username, password) in [("alice", "apw"), ("bob", "bpw"), ("carol", "cpw")] {
+        sign_up(username, password, &poster, &store, &mutable).await;
+    }
+    befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+    befriend(("alice", "apw"), ("carol", "cpw"), &poster, &store, &mutable).await;
+    let alice = login("alice", "apw", &poster, &store, &mutable).await;
+    let docs = alice.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    let file = docs.upload("a.txt", b"data").await.unwrap();
+    peergos_fs::share_read_access(alice.user().unwrap(), "docs/a.txt", file.capability(), "bob", store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+
+    alice.share_write_access("docs", "carol").await.unwrap();
+
+    let bob = login("bob", "bpw", &poster, &store, &mutable).await;
+    let friends = peergos_fs::get_friends(bob.user().unwrap(), store.clone(), mutable.as_ref()).await.unwrap();
+    let from_alice = friends.iter().find(|e| e.owner_name == "alice").unwrap();
+    let caps = peergos_fs::read_shared_capabilities(&from_alice.pointer, store.clone(), mutable.as_ref()).await.unwrap();
+    let read = peergos_fs::read_file(caps.last().unwrap(), store.clone(), mutable.as_ref()).await;
+    assert_eq!(read.expect("bob lost access").1, b"data");
+}
+
+#[tokio::test]
+async fn link_inside_folder_survives_granting_write_access() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let docs = ctx.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    docs.upload("a.txt", b"data").await.unwrap();
+    let link = ctx.create_secret_link("docs/a.txt", false, "", None, None).await.unwrap();
+
+    ctx.create_secret_link("docs", true, "", None, None).await.unwrap();
+
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, store.as_ref(), None).await.unwrap();
+    let read = peergos_fs::read_file(&caps[0], store.clone(), mutable.as_ref()).await;
+    assert_eq!(read.expect("the link stopped working").1, b"data");
+}
+
+/// If a shared file is deleted, whoever it was shared with mustn't be given a new one in its
+/// place.
+#[tokio::test]
+async fn friend_isnt_given_replacement_of_deleted_file() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    sign_up("alice", "apw", &poster, &store, &mutable).await;
+    sign_up("bob", "bpw", &poster, &store, &mutable).await;
+    befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+    let alice = login("alice", "apw", &poster, &store, &mutable).await;
+    let docs = alice.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    let file = docs.upload("a.txt", b"old").await.unwrap();
+    peergos_fs::share_read_access(alice.user().unwrap(), "docs/a.txt", file.capability(), "bob", store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    docs.remove_child("a.txt").await.unwrap();
+    docs.upload("a.txt", b"new").await.unwrap();
+
+    alice.create_secret_link("docs", true, "", None, None).await.unwrap();
+
+    let bob = login("bob", "bpw", &poster, &store, &mutable).await;
+    let friends = peergos_fs::get_friends(bob.user().unwrap(), store.clone(), mutable.as_ref()).await.unwrap();
+    let from_alice = friends.iter().find(|e| e.owner_name == "alice").unwrap();
+    for cap in peergos_fs::read_shared_capabilities(&from_alice.pointer, store.clone(), mutable.as_ref()).await.unwrap() {
+        let read = peergos_fs::read_file(&cap, store.clone(), mutable.as_ref()).await;
+        assert!(read.is_err(), "bob was given the new file");
+    }
+}
+
+#[tokio::test]
+async fn link_doesnt_open_replacement_of_deleted_file() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let docs = ctx.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    docs.upload("a.txt", b"old").await.unwrap();
+    let link = ctx.create_secret_link("docs/a.txt", false, "", None, None).await.unwrap();
+    docs.remove_child("a.txt").await.unwrap();
+    docs.upload("a.txt", b"new").await.unwrap();
+
+    ctx.create_secret_link("docs", true, "", None, None).await.unwrap();
+
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, store.as_ref(), None).await;
+    for cap in caps.unwrap_or_default() {
+        let read = peergos_fs::read_file(&cap, store.clone(), mutable.as_ref()).await;
+        assert!(read.is_err(), "the link opens the new file");
+    }
+}
+
+/// Deleting one of the files in a link mustn't stop it opening the rest, or their owner could no
+/// longer revoke access to them by deleting the link. Nor must it stop write access being granted.
+#[tokio::test]
+async fn link_to_several_files_survives_one_being_deleted() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let docs = ctx.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    docs.upload("a.txt", b"alpha").await.unwrap();
+    docs.upload("b.txt", b"beta").await.unwrap();
+    let paths = ["docs/a.txt".to_string(), "docs/b.txt".to_string()];
+    let props = ctx.create_secret_link_to(&paths, &[], "", None, None).await.unwrap();
+    let link = ctx.secret_link_string(&props).unwrap();
+    docs.remove_child("a.txt").await.unwrap();
+
+    ctx.create_secret_link("docs", true, "", None, None).await.unwrap();
+
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, store.as_ref(), None).await.expect("the link stopped working");
+    assert_eq!(caps.len(), 1);
+    assert_eq!(peergos_fs::read_file(&caps[0], store.clone(), mutable.as_ref()).await.unwrap().1, b"beta");
+    let b = ctx.get_by_path("docs/b.txt").await.unwrap().unwrap().capability().clone();
+    ctx.delete_secret_link("docs/b.txt", props.label).await.unwrap();
+    let read = peergos_fs::read_file(&b, store.clone(), mutable.as_ref()).await;
+    assert!(read.is_err(), "access wasn't revoked");
+}
+
+/// Delete a folder, cutting the connection at each commit in turn until it succeeds. A link to
+/// something in it must go if the folder does, and not otherwise.
+#[tokio::test]
+async fn interrupted_deletion() {
+    for (nth, reaches_server) in (1..20).flat_map(|nth| [(nth, false), (nth, true)]) {
+        let case = format!("cut at commit {nth}, which reached the server: {reaches_server}");
+        let server = MockServer::new();
+        let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+        let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+        let home = ctx.get_home().await.unwrap();
+        home.mkdir("docs").await.unwrap().upload("a.txt", b"data").await.unwrap();
+        let link = ctx.create_secret_link("docs/a.txt", false, "", None, None).await.unwrap();
+
+        connection.cut_at(nth, reaches_server);
+        let deleted = home.remove_child("docs").await.is_ok();
+        connection.reconnect();
+
+        let exists = ctx.get_by_path("docs").await.expect(&case).is_some();
+        let opens = peergos_fs::retrieve_secret_link_capabilities(&link, store.as_ref(), None).await.is_ok();
+        let links = peergos_fs::get_links(ctx.user().unwrap(), "docs/a.txt", store.clone(), mutable.as_ref()).await.expect(&case);
+        assert_eq!(opens, exists, "{case}: whether the link opens");
+        assert_eq!(!links.is_empty(), exists, "{case}: whether the link is recorded");
+        if deleted {
+            assert!(!exists, "{case}");
+            return;
+        }
+    }
+    panic!("it never succeeded");
+}
