@@ -507,7 +507,7 @@ impl FileWrapper {
                     self.signer.clone(),
                     self.mirror_bat.as_ref(),
                     self.store.clone(),
-                    self.mutable.as_ref(),
+                    self.mutable.clone(),
                 )
                 .await?;
             }
@@ -542,7 +542,7 @@ impl FileWrapper {
                     self.mirror_bat.as_ref(),
                     open,
                     self.store.clone(),
-                    self.mutable.as_ref(),
+                    self.mutable.clone(),
                 )
                 .await?;
             }
@@ -592,13 +592,23 @@ impl FileWrapper {
         .await
     }
 
-    /// Remove a child (file or directory) from this directory (`remove`).
+    /// Remove a child (file or directory) from this directory, and forget who it was
+    /// shared with (`remove`), in one commit.
     pub async fn remove_child(&self, name: &str) -> Result<()> {
         // Resolve the child first so we can drop its own cache entry (it is removed,
         // not merely re-keyed) along with this directory's node. Best-effort.
         let child_key = self.child(name).await.ok().flatten().map(|c| c.cap.map_key.clone());
         let prior = self.writer_root().await;
-        crate::delete_child(&self.cap, name, self.signer.clone(), self.mirror_bat.as_ref(), self.store.clone(), self.mutable.as_ref()).await?;
+        let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
+        net.disable_commits();
+        let store: Arc<dyn ContentAddressedStorage> = net.storage();
+        let mutable: Arc<dyn MutablePointers> = net.pointers();
+        crate::delete_child(&self.cap, name, self.signer.clone(), self.mirror_bat.as_ref(), store.clone(), mutable.as_ref()).await?;
+        if let Some(s) = &self.sharing {
+            let path = s.home_relative(&join(&self.path, name));
+            crate::UserContext::for_user(s.user.clone(), &s.poster, &store, &mutable).forget_shares(&path).await?;
+        }
+        net.commit_atomically(&self.cap.owner).await?;
         let mut changed: Vec<&[u8]> = vec![&self.cap.map_key];
         if let Some(k) = &child_key {
             changed.push(k);
@@ -625,8 +635,8 @@ impl FileWrapper {
         Ok(())
     }
 
-    /// Move a child of this directory into `target` (`moveTo`). See
-    /// [`crate::move_to`] for the fast/slow path semantics.
+    /// Move a child of this directory into `target` (`moveTo`), in one commit unless it
+    /// has to be copied. See [`crate::move_to`] for the fast/slow path semantics.
     pub async fn move_child(&self, name: &str, target: &FileWrapper, keep_access: bool) -> Result<AbsoluteCapability> {
         let child_key = self.child(name).await.ok().flatten().map(|c| c.cap.map_key.clone());
         let src_prior = self.writer_root().await;
@@ -635,8 +645,13 @@ impl FileWrapper {
             .await?
             .into_iter()
             .find(|e| e.name == name);
-        let moved = crate::move_to(&self.cap, name, &target.cap, keep_access, self.signer.clone(), self.mirror_bat.as_ref(), self.store.clone(), self.mutable.as_ref())
+        // an interruption between commits could leave the child in both directories, or neither
+        let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
+        let (store, mutable) = (net.storage(), net.pointers());
+        let moved = crate::move_to(&self.cap, name, &target.cap, keep_access, self.signer.clone(), self.mirror_bat.as_ref(), store.clone(), mutable.as_ref())
             .await?;
+        let _paused = mutable.pause_commits();
+        let mut reshare = None;
         if let (Some(s), Some(entry)) = (&self.sharing, entry) {
             let from = s.home_relative(&join(&self.path, name));
             // the moves that keep every key
@@ -644,15 +659,19 @@ impl FileWrapper {
             match (&target.sharing, kept) {
                 (Some(t), true) => {
                     let to = t.home_relative(&join(&target.path, name));
-                    crate::social::move_shared_with(&s.user, &from, &to, self.store.clone(), self.mutable.as_ref()).await?;
+                    crate::social::move_shared_with(&s.user, &from, &to, store, mutable.as_ref()).await?;
                     if moved.writer != entry.cap.writer {
-                        crate::UserContext::for_user(s.user.clone(), &s.poster, &self.store, &self.mutable)
-                            .reshare_all_shares_and_links_recursive(&to)
-                            .await?;
+                        reshare = Some((s, to));
                     }
                 }
-                _ => crate::social::clear_shared_with(&s.user, &from, self.store.clone(), self.mutable.as_ref()).await?,
+                _ => crate::social::clear_shared_with(&s.user, &from, store, mutable.as_ref()).await?,
             }
+        }
+        net.commit_atomically(&self.cap.owner).await?;
+        if let Some((s, path)) = reshare {
+            crate::UserContext::for_user(s.user.clone(), &s.poster, &self.store, &self.mutable)
+                .reshare_all_shares_and_links_recursive(&path)
+                .await?;
         }
         // Both the source directory (child removed) and destination (child added)
         // changed. They may share a writer/tree or not; migrate each independently.

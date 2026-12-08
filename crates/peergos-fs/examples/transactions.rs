@@ -3,7 +3,7 @@
 //!
 //!   cargo run -p peergos-fs --example transactions -- http://localhost:7777/
 
-use peergos_core::mutable::HttpMutablePointers;
+use peergos_core::mutable::{HttpMutablePointers, MutablePointers};
 use peergos_core::{ContentAddressedStorage, HttpStorage, ReqwestPoster};
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,12 +14,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base = std::env::args().nth(1).unwrap_or_else(|| "http://localhost:7777/".to_string());
     let poster = Arc::new(ReqwestPoster::new(&base, false)?);
     let store: Arc<dyn ContentAddressedStorage> = Arc::new(HttpStorage::new(poster.clone(), true));
-    let mutable = HttpMutablePointers::new(poster.clone());
+    let mutable: Arc<dyn MutablePointers> = Arc::new(HttpMutablePointers::new(poster.clone()));
     let (u, p) = ("w2", "w2pass");
     match peergos_fs::signup(u, p, None, poster.as_ref(), store.as_ref()).await {
         Ok(()) | Err(_) => {}
     }
-    let user = peergos_fs::login(u, p, poster.as_ref(), store.clone(), &mutable, None).await?;
+    let user = peergos_fs::login(u, p, poster.as_ref(), store.clone(), mutable.as_ref(), None).await?;
     let home = user.home().ok_or("no home")?.clone();
 
     let chunk = peergos_fs::LEGACY_CHUNK_SIZE as usize;
@@ -32,9 +32,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("== Normal upload ==");
     let cap = peergos_fs::upload_file_with_transaction(
         &home, &home, "/w2/normal.bin", "normal.bin", size as u64, None, None, None, reader.clone(),
-        store.clone(), &mutable).await?;
-    let open = peergos_fs::list_open_transactions(&home, store.clone(), &mutable).await?;
-    let (_p, back) = peergos_fs::read_file(&cap, store.clone(), &mutable).await?;
+        store.clone(), mutable.clone()).await?;
+    let open = peergos_fs::list_open_transactions(&home, store.clone(), mutable.as_ref()).await?;
+    let (_p, back) = peergos_fs::read_file(&cap, store.clone(), mutable.as_ref()).await?;
     println!("  uploaded {} bytes; open transactions: {}; read-back matches: {}", size, open.len(), back == data);
     assert!(open.is_empty() && back == data);
 
@@ -56,27 +56,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let err = peergos_fs::upload_file_with_transaction(
         &home, &home, "/w2/big.bin", "big.bin", size as u64, None, None, None, open2,
-        store.clone(), &mutable).await;
+        store.clone(), mutable.clone()).await;
     println!("  upload result: {:?}", err.as_ref().map(|_| "ok").map_err(|e| e.to_string()));
     assert!(err.is_err(), "upload should have been interrupted");
 
-    let open = peergos_fs::list_open_transactions(&home, store.clone(), &mutable).await?;
+    let open = peergos_fs::list_open_transactions(&home, store.clone(), mutable.as_ref()).await?;
     println!("  open transactions after interruption: {}", open.len());
     for t in &open {
         println!("    {} -> path={:?} size={} chunks={}", &t.name[..16.min(t.name.len())], t.path, t.size, t.chunk_count());
     }
     assert_eq!(open.len(), 1);
     // The interrupted file is not yet visible in home.
-    let visible = peergos_fs::list_directory(&home, store.clone(), &mutable).await?.iter().any(|e| e.name == "big.bin");
+    let visible = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await?.iter().any(|e| e.name == "big.bin");
     println!("  big.bin visible in home yet: {visible}");
 
     // 3. Resume the interrupted upload with a good reader → completes.
     println!("\n== Resume ==");
     let txn = open.into_iter().next().unwrap();
     let full = { let d = data.clone(); move || Ok(Cursor::new(d.clone())) };
-    let resumed = peergos_fs::resume_transaction(&home, &home, None, &txn, None, full, store.clone(), &mutable).await?;
-    let after = peergos_fs::list_open_transactions(&home, store.clone(), &mutable).await?;
-    let (_p, back) = peergos_fs::read_file(&resumed, store.clone(), &mutable).await?;
+    let resumed = peergos_fs::resume_transaction(&home, &home, None, &txn, None, full, store.clone(), mutable.clone()).await?;
+    let after = peergos_fs::list_open_transactions(&home, store.clone(), mutable.as_ref()).await?;
+    let (_p, back) = peergos_fs::read_file(&resumed, store.clone(), mutable.as_ref()).await?;
     println!("  resumed; open transactions: {}; read-back matches: {}", after.len(), back == data);
     assert!(after.is_empty() && back == data);
 
@@ -95,11 +95,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let _ = peergos_fs::upload_file_with_transaction(
-        &home, &home, "/w2/scratch.bin", "scratch.bin", size as u64, None, None, None, open3, store.clone(), &mutable).await;
-    let open = peergos_fs::list_open_transactions(&home, store.clone(), &mutable).await?;
+        &home, &home, "/w2/scratch.bin", "scratch.bin", size as u64, None, None, None, open3, store.clone(), mutable.clone()).await;
+    let open = peergos_fs::list_open_transactions(&home, store.clone(), mutable.as_ref()).await?;
     assert_eq!(open.len(), 1, "expected a stuck transaction to clear");
-    peergos_fs::clear_transaction(&home, &open[0], store.clone(), &mutable).await?;
-    let after = peergos_fs::list_open_transactions(&home, store.clone(), &mutable).await?;
+    peergos_fs::clear_transaction(&home, &open[0], store.clone(), mutable.as_ref()).await?;
+    let after = peergos_fs::list_open_transactions(&home, store.clone(), mutable.as_ref()).await?;
     println!("  cleared; open transactions now: {}", after.len());
     assert!(after.is_empty());
 

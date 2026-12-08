@@ -431,14 +431,13 @@ impl MockServer {
                     Some(list) => list.iter().map(SignedPointerUpdate::from_cbor).collect::<Result<Vec<_>>>()?,
                     None => Vec::new(),
                 };
-                let mut ok = true;
-                for u in updates {
-                    if !self.verifies_pointer(&owner, &u.writer, &u.signed, &HashMap::new()).await? {
-                        return Err(Error::Http("status 500: Invalid pointer signature".into()));
+                for u in &updates {
+                    if !self.is_authorized(&owner, &u.writer).await? {
+                        return Err(Error::Http(format!("status 500: Key not allowed to write to this server: {}", u.writer)));
                     }
-                    ok &= self.is_authorized(&owner, &u.writer).await? && self.apply_cas(&owner, &u.writer, u.signed)?;
                 }
-                Ok(vec![ok as u8])
+                self.set_pointers(&owner, &updates, &HashMap::new()).await?;
+                Ok(vec![1])
             }
             other => Err(Error::Http(format!("status 404: mock mutable has no route for {other}"))),
         }
@@ -748,6 +747,9 @@ impl MockServer {
                     if commit.tid.is_none() {
                         return reject("Blocks committed before the pointer that names them need a transaction!".into());
                     }
+                    if !self.is_authorized(owner, &w.writer).await? {
+                        return reject(format!("Key not allowed to write to this server: {}", w.writer));
+                    }
                     let current = self.current_pointer(owner, &w.writer)?;
                     let expected = WriterCommit::block_list_payload(&cids, PointerUpdate::increment(current.sequence));
                     if !self.verifies(owner, &w.writer, sig, &expected, SigningDomain::BlockList, &call_blocks).await? {
@@ -827,35 +829,58 @@ impl MockServer {
         if !commit.has_pointer_update() {
             self.blocks_only_commits.fetch_add(1, Ordering::SeqCst);
         }
-        let before = self.pointers.lock().unwrap().clone();
-        for w in &commit.writers {
-            let p = match &w.pointer {
-                Some(p) => p,
-                None => continue,
-            };
-            // a writer this call creates is authorised by an earlier writer's update naming it
-            if !self.is_authorized(owner, &w.writer).await? {
-                *self.pointers.lock().unwrap() = before;
-                return reject(format!("Key not allowed to write to this server: {}", w.writer));
+        let signed: Vec<SignedPointerUpdate> = commit.writers.iter().filter_map(|w| w.pointer.clone()).collect();
+        let mut new_writers = Vec::new();
+        for u in &signed {
+            if !self.is_authorized(owner, &u.writer).await? {
+                new_writers.push(&u.writer);
             }
-            if !self.verifies_pointer(owner, &w.writer, &p.signed, &call_blocks).await? {
+        }
+        let before = self.set_pointers(owner, &signed, &call_blocks).await?;
+        // a writer this call creates is authorised by another's update naming it
+        for writer in new_writers {
+            if !self.is_authorized(owner, writer).await? {
                 *self.pointers.lock().unwrap() = before;
-                return reject(format!("Invalid pointer signature for {}", w.writer));
-            }
-            let current = self.current_pointer(owner, &w.writer)?;
-            if !self.apply_cas(owner, &w.writer, p.signed.clone())? {
-                *self.pointers.lock().unwrap() = before;
-                let claimed = parse_pointer_update(&w.writer, &p.signed)?.original;
-                let show = |c: &Option<Cid>| c.as_ref().map(|c| c.to_string()).unwrap_or_default();
-                return reject(format!(
-                    "PointerCAS:{},{},{}",
-                    show(&current.updated),
-                    current.sequence.map(|s| s.to_string()).unwrap_or_default(),
-                    show(&claimed)
-                ));
+                return reject(format!("Key not allowed to write to this server: {writer}"));
             }
         }
         Ok(link_list(&written))
+    }
+
+    /// Set several pointers, or none of them. Each is checked against what it was before,
+    /// so a writer can only have one (`UserRepository.setPointers`). Returns every pointer
+    /// as it was before.
+    async fn set_pointers(
+        &self,
+        owner: &PublicKeyHash,
+        updates: &[SignedPointerUpdate],
+        in_call: &HashMap<Cid, Vec<u8>>,
+    ) -> Result<HashMap<(Vec<u8>, Vec<u8>), Vec<u8>>> {
+        for u in updates {
+            if !self.verifies_pointer(owner, &u.writer, &u.signed, in_call).await? {
+                return Err(Error::Http(format!("status 500: Invalid pointer signature for {}", u.writer)));
+            }
+        }
+        let mut pointers = self.pointers.lock().unwrap();
+        for u in updates {
+            let current = match pointers.get(&(pkh_key(owner), pkh_key(&u.writer))) {
+                Some(p) => parse_pointer_update(&u.writer, p)?,
+                None => PointerUpdate::empty(),
+            };
+            let claimed = parse_pointer_update(&u.writer, &u.signed)?.original;
+            if claimed != current.updated {
+                let show = |c: &Option<Cid>| c.as_ref().map(|c| c.to_string()).unwrap_or_default();
+                return Err(Error::Http(format!(
+                    "status 500: PointerCAS:{},{},{}",
+                    show(&current.updated),
+                    current.sequence.map(|s| s.to_string()).unwrap_or_default(),
+                    show(&claimed)
+                )));
+            }
+        }
+        let before = pointers.clone();
+        pointers.extend(updates.iter().map(|u| ((pkh_key(owner), pkh_key(&u.writer)), u.signed.clone())));
+        Ok(before)
     }
 
     fn current_pointer(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> Result<PointerUpdate> {

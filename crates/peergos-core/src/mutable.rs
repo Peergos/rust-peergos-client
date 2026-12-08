@@ -5,6 +5,7 @@
 //! stored value is the writer's signature over the CBOR of the CAS pair; reading
 //! the target therefore requires the writer's public signing key to unwrap it.
 
+use crate::buffered::PausedCommits;
 use crate::error::{Error, Result};
 use crate::keys::{PublicKeyHash, SigningPrivateKeyAndPublicHash};
 use crate::poster::HttpPoster;
@@ -167,6 +168,32 @@ pub trait MutablePointers: Send + Sync {
         owner: &PublicKeyHash,
         writer: &PublicKeyHash,
     ) -> Result<Option<Vec<u8>>>;
+
+    /// Forget any cached pointer for a writer, as a bulk commit may have updated it
+    /// (`recordApplied`).
+    fn invalidate(&self, _owner: &PublicKeyHash, _writer: &PublicKeyHash) {}
+
+    /// If updates are buffered, stop them being committed until the result is dropped, so
+    /// that those made in the meantime are committed together.
+    fn pause_commits(&self) -> Option<PausedCommits> {
+        None
+    }
+
+    /// If updates are buffered, what they'll be committed to.
+    fn unbuffered(&self) -> Option<Arc<dyn MutablePointers>> {
+        None
+    }
+
+    /// If a writer has buffered updates, have them follow on from `committed`, an update that
+    /// was made [`unbuffered`](Self::unbuffered). Returns whether there are any, in which case
+    /// what `committed` changed also needs changing in them.
+    fn rebase(&self, _owner: &PublicKeyHash, _writer: &PublicKeyHash, _committed: &PointerUpdate) -> bool {
+        false
+    }
+
+    /// If updates are buffered, don't merge a writer's with someone else's if theirs change
+    /// what's at `map_key`, as though ours did too.
+    fn rely_on(&self, _writer: &PublicKeyHash, _map_key: &[u8]) {}
 
     /// Sign and submit a [`PointerUpdate`] as the given writer.
     async fn set_pointer_update(

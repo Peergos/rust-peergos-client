@@ -26,12 +26,14 @@ const SLOTS: usize = 1 << BIT_WIDTH;
 /// Merge the champ trees of three WriterData blocks (`base`, `ours`, `theirs`) and
 /// return the serialized merged WriterData (based on `theirs`, tree replaced by the
 /// merged root). New champ nodes are written to `storage`.
+#[allow(clippy::too_many_arguments)]
 pub async fn merge_writer_data(
     owner: &PublicKeyHash,
     signer: &SigningPrivateKeyAndPublicHash,
     base_wd: &Cid,
     our_wd: &Cid,
     their_wd: &Cid,
+    relied_on: &HashSet<Vec<u8>>,
     storage: Arc<dyn ContentAddressedStorage>,
     tid: &TransactionId,
 ) -> Result<Vec<u8>> {
@@ -40,7 +42,7 @@ pub async fn merge_writer_data(
     let theirs = get_block(owner, their_wd, storage.as_ref()).await?;
 
     let merged_root =
-        merge_champ(owner, signer, &tree_root(&base)?, &tree_root(&ours)?, &tree_root(&theirs)?, storage, tid).await?;
+        merge_champ(owner, signer, &tree_root(&base)?, &tree_root(&ours)?, &tree_root(&theirs)?, relied_on, storage, tid).await?;
     Ok(with_tree(&theirs, &merged_root)?.to_bytes())
 }
 
@@ -72,13 +74,16 @@ struct DiffEntry {
 }
 
 /// Apply the changes the REMOTE side made (`base`→`theirs`) on top of OUR tree,
-/// refusing if both sides changed the same key. Only changed nodes are loaded.
+/// refusing if both sides changed the same key, or they changed one that ours relied
+/// on. Only changed nodes are loaded.
+#[allow(clippy::too_many_arguments)]
 async fn merge_champ(
     owner: &PublicKeyHash,
     signer: &SigningPrivateKeyAndPublicHash,
     base: &Cid,
     ours: &Cid,
     theirs: &Cid,
+    relied_on: &HashSet<Vec<u8>>,
     storage: Arc<dyn ContentAddressedStorage>,
     tid: &TransactionId,
 ) -> Result<Cid> {
@@ -87,9 +92,8 @@ async fn merge_champ(
     let mut remote_diff = Vec::new();
     diff(owner, &Some(base.clone()), &Some(theirs.clone()), 0, Vec::new(), Vec::new(), &mut remote_diff, storage.as_ref()).await?;
 
-    let our_keys: HashSet<Vec<u8>> = our_diff.iter().map(|d| d.key.clone()).collect();
-    let their_keys: HashSet<Vec<u8>> = remote_diff.iter().map(|d| d.key.clone()).collect();
-    if our_keys.intersection(&their_keys).next().is_some() {
+    let our_keys: HashSet<&Vec<u8>> = our_diff.iter().map(|d| &d.key).chain(relied_on).collect();
+    if remote_diff.iter().any(|d| our_keys.contains(&d.key)) {
         return Err(Error::Protocol("Concurrent modification of a file or directory!".into()));
     }
 
@@ -280,7 +284,7 @@ mod tests {
         let ours = champ_with(Some(&base), &[(b"d", 4)], &owner, &signer, store.clone(), &tid).await; // +d
         let theirs = champ_with(Some(&base), &[(b"e", 5)], &owner, &signer, store.clone(), &tid).await; // +e
 
-        let merged = merge_champ(&owner, &signer, &base, &ours, &theirs, store.clone(), &tid).await.unwrap();
+        let merged = merge_champ(&owner, &signer, &base, &ours, &theirs, &HashSet::new(), store.clone(), &tid).await.unwrap();
         let cw = ChampWrapper::create(owner.clone(), merged, None, store.clone(), identity_key_hasher()).await.unwrap();
         for (k, v) in [(&b"a"[..], 1), (b"b", 2), (b"c", 3), (b"d", 4), (b"e", 5)] {
             assert_eq!(cw.get(k).await.unwrap(), Some(CborObject::Long(v)), "key {:?}", k);
@@ -293,7 +297,7 @@ mod tests {
         let base = champ_with(None, &[(b"a", 1)], &owner, &signer, store.clone(), &tid).await;
         let ours = champ_with(Some(&base), &[(b"a", 2)], &owner, &signer, store.clone(), &tid).await;
         let theirs = champ_with(Some(&base), &[(b"a", 3)], &owner, &signer, store.clone(), &tid).await;
-        assert!(merge_champ(&owner, &signer, &base, &ours, &theirs, store.clone(), &tid).await.is_err());
+        assert!(merge_champ(&owner, &signer, &base, &ours, &theirs, &HashSet::new(), store.clone(), &tid).await.is_err());
     }
 
     #[tokio::test]
@@ -307,7 +311,7 @@ mod tests {
         let theirs = cw.root_hash().clone();
         let ours = champ_with(Some(&base), &[(b"c", 3)], &owner, &signer, store.clone(), &tid).await; // +c
 
-        let merged = merge_champ(&owner, &signer, &base, &ours, &theirs, store.clone(), &tid).await.unwrap();
+        let merged = merge_champ(&owner, &signer, &base, &ours, &theirs, &HashSet::new(), store.clone(), &tid).await.unwrap();
         let m = ChampWrapper::create(owner.clone(), merged, None, store.clone(), identity_key_hasher()).await.unwrap();
         assert!(m.get(b"a").await.unwrap().is_some());
         assert!(m.get(b"b").await.unwrap().is_none(), "remote removal should apply");

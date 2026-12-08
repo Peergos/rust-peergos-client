@@ -18,10 +18,11 @@ use crate::signup::signup;
 use peergos_cbor::{CborObject, Cborable};
 use peergos_core::error::{Error, Result};
 use peergos_core::auth::{BatId, BatWithId};
-use peergos_core::keys::SecretSigningKey;
+use peergos_core::keys::{PublicKeyHash, SecretSigningKey};
 use peergos_core::mutable::MutablePointers;
 use peergos_core::storage::{url_encode, ContentAddressedStorage};
 use peergos_core::HttpPoster;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,6 +32,9 @@ fn split_home_path(path: &str) -> (&str, &str) {
     let trimmed = path.trim_matches('/');
     trimmed.rsplit_once('/').unwrap_or(("", trimmed))
 }
+
+/// A writer that was replaced, the one that replaced it, and its quota.
+type MovedQuota = (PublicKeyHash, PublicKeyHash, i64);
 
 /// A link can hold this many items; the real limit is that the serialised link fits
 /// in one block, which [`crate::put_secret_link`] enforces.
@@ -1031,7 +1035,26 @@ impl UserContext {
         for path in paths.iter().filter(|p| writable.contains(*p)) {
             self.split_into_own_writing_space(path).await?;
         }
-        let mut candidates = paths.clone();
+        let Some(_paused) = self.mutable.pause_commits() else {
+            // not buffered yet
+            let (ctx, net) = self.buffered();
+            let (props, quotas) = Box::pin(ctx.update_link_and_revoke(&paths, &writable, props)).await?;
+            net.commit_atomically(&self.require_user()?.identity).await?;
+            self.carry_over_quotas(quotas).await?;
+            return Ok(props);
+        };
+        Ok(self.update_link_and_revoke(&paths, &writable, props).await?.0)
+    }
+
+    /// Write a link's new membership, and revoke access to whatever it no longer gives
+    /// (`updateSecretLinkAndRevoke`).
+    async fn update_link_and_revoke(
+        &self,
+        paths: &[String],
+        writable: &std::collections::HashSet<String>,
+        props: crate::LinkProperties,
+    ) -> Result<(crate::LinkProperties, Vec<MovedQuota>)> {
+        let mut candidates = paths.to_vec();
         candidates.extend(props.members.iter().filter_map(|m| self.home_relative(&m.path).ok()));
         let old = self.recorded_link(props.label, &candidates).await?;
         let old_members = match &old {
@@ -1055,21 +1078,22 @@ impl UserContext {
         removed.retain(|p| !paths.contains(p));
         removed.sort();
         removed.dedup();
-        let minted = self.mint_link(&paths, &writable, props).await?;
+        let minted = self.mint_link(paths, writable, props).await?;
         let user = self.require_user()?;
         for gone in &removed {
             crate::remove_link(user, gone, minted.label, self.store.clone(), self.mutable.as_ref()).await?;
         }
         if lost.is_empty() {
-            return Ok(minted);
+            return Ok((minted, Vec::new()));
         }
-        self.revoke_link_access(&lost).await?;
+        let quotas = self.revoke_link_access(&lost).await?;
         // rotating sends this link again, which replaces the value we wrote
-        Ok(crate::get_links(user, &paths[0], self.store.clone(), self.mutable.as_ref())
+        let current = crate::get_links(user, &paths[0], self.store.clone(), self.mutable.as_ref())
             .await?
             .into_iter()
             .find(|l| l.label == minted.label)
-            .unwrap_or(minted))
+            .unwrap_or(minted);
+        Ok((current, quotas))
     }
 
     /// The owner's record of a link, preferring one that knows its members.
@@ -1106,7 +1130,13 @@ impl UserContext {
         .await?;
         let mut members = Vec::with_capacity(caps.len());
         for cap in caps {
-            let Ok(path) = crate::reconstruct_link_path(&cap, self.store.clone(), self.mutable.as_ref()).await else { continue };
+            let path = match crate::reconstruct_link_path(&cap, self.store.clone(), self.mutable.as_ref()).await {
+                Ok(path) => path,
+                // it isn't there
+                Err(Error::Protocol(_)) => continue,
+                // it may still be, so must not be missed
+                Err(e) => return Err(e),
+            };
             let Ok(path) = self.home_relative(&path) else { continue };
             members.push(crate::LinkMember { path, writable: cap.w_base_key.is_some() });
         }
@@ -1117,7 +1147,8 @@ impl UserContext {
     /// send every other share and link of them again. Writable members get a new
     /// signer too. A read only member that is public anyway is left alone, and
     /// anything published at or below a rotated path is published with its new cap.
-    async fn revoke_link_access(&self, lost: &[crate::LinkMember]) -> Result<()> {
+    /// Returns the quotas to carry over to new signers once this is committed.
+    async fn revoke_link_access(&self, lost: &[crate::LinkMember]) -> Result<Vec<MovedQuota>> {
         let mut by_path: Vec<(String, bool)> = Vec::new();
         for m in lost {
             match by_path.iter_mut().find(|(p, _)| *p == m.path) {
@@ -1125,18 +1156,59 @@ impl UserContext {
                 None => by_path.push((m.path.clone(), m.writable)),
             }
         }
+        let mut quotas = if by_path.iter().any(|(_, writable)| *writable) {
+            self.writer_quota_map().await.unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let mut moved: Vec<MovedQuota> = Vec::new();
         for (path, writable) in by_path {
-            self.rotate_for_link(&path, writable).await?;
+            for (old, new) in self.rotate_for_link(&path, writable).await? {
+                let Some(quota) = quotas.remove(&old) else { continue };
+                quotas.insert(new.clone(), quota);
+                // one member can be inside another, and so rotated twice
+                match moved.iter_mut().find(|(_, to, _)| *to == old) {
+                    Some((_, to, _)) => *to = new,
+                    None => moved.push((old, new, quota)),
+                }
+            }
+        }
+        Ok(moved)
+    }
+
+    async fn carry_over_quotas(&self, quotas: Vec<MovedQuota>) -> Result<()> {
+        let user = self.require_user()?;
+        for (old_writer, new_writer, quota) in quotas {
+            crate::writer_quota::set_writer_quota(&user.signer, &new_writer, Some(quota), self.poster.as_ref()).await?;
+            if let Err(e) = crate::writer_quota::set_writer_quota(&user.signer, &old_writer, None, self.poster.as_ref()).await {
+                log::warn!("Couldn't remove the cap of rotated signer {old_writer}: {e}");
+            }
         }
         Ok(())
     }
 
-    async fn rotate_for_link(&self, path: &str, writable: bool) -> Result<()> {
+    /// For writes that only make sense together, to finish with
+    /// [`commit_atomically`](peergos_core::BufferedNetwork::commit_atomically).
+    fn buffer(&self) -> peergos_core::BufferedNetwork {
+        let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
+        net.disable_commits();
+        net
+    }
+
+    /// This context, writing to a [`buffer`](Self::buffer).
+    fn buffered(&self) -> (UserContext, peergos_core::BufferedNetwork) {
+        let net = self.buffer();
+        let ctx = UserContext { store: net.storage(), mutable: net.pointers(), cache: CryptreeCache::new(), ..self.clone() };
+        (ctx, net)
+    }
+
+    /// Returns the new signer of each writer that was replaced.
+    async fn rotate_for_link(&self, path: &str, writable: bool) -> Result<HashMap<PublicKeyHash, PublicKeyHash>> {
         if !writable && self.is_public(path).await? {
-            return Ok(());
+            return Ok(HashMap::new());
         }
         if self.get_by_path(path).await?.is_none() {
-            return Ok(());
+            return Ok(HashMap::new());
         }
         let user = self.require_user()?;
         let (parent_path, name) = split_home_path(path);
@@ -1145,25 +1217,13 @@ impl UserContext {
             .await?
             .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
         let mb = user.mirror_bat_id();
-        let rotate_signers = writable;
-        let quotas = if rotate_signers { self.writer_quota_map().await.unwrap_or_default() } else { Default::default() };
-        let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
-        let bstore: Arc<dyn ContentAddressedStorage> = net.storage();
         let (_, rotated) = crate::rotate::rotate_child(
-            parent.capability(), name, parent.signer().cloned(), rotate_signers, mb.as_ref(), &bstore, net.pointers().as_ref(),
+            parent.capability(), name, parent.signer().cloned(), writable, mb.as_ref(), &self.store, self.mutable.as_ref(),
         )
         .await?;
-        net.commit(&user.identity).await?;
-        for (old_writer, new_writer) in rotated {
-            if let Some(quota) = quotas.get(&old_writer) {
-                crate::writer_quota::set_writer_quota(&user.signer, &new_writer, Some(*quota), self.poster.as_ref()).await?;
-                if let Err(e) = crate::writer_quota::set_writer_quota(&user.signer, &old_writer, None, self.poster.as_ref()).await {
-                    log::warn!("Couldn't remove the cap of rotated signer {old_writer}: {e}");
-                }
-            }
-        }
         self.reshare_all_shares_and_links_recursive(path).await?;
-        Box::pin(self.update_published_caps(path)).await
+        Box::pin(self.update_published_caps(path)).await?;
+        Ok(rotated)
     }
 
     /// Delete every link that has expired, rotating the keys of what it held
@@ -1281,8 +1341,9 @@ impl UserContext {
             .get_by_path(parent_path)
             .await?
             .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
-        crate::unshare_read_access(user, parent_path, parent.capability(), name, users, self.store.clone(), self.mutable.as_ref())
-            .await
+        let net = self.buffer();
+        crate::unshare_read_access(user, parent_path, parent.capability(), name, users, net.storage(), net.pointers().as_ref()).await?;
+        net.commit_atomically(&user.identity).await
     }
 
     /// Revoke write access to the item at home-relative `path` from `users`, which
@@ -1303,8 +1364,9 @@ impl UserContext {
             .writer
             .clone();
         let quotas = self.writer_quota_map().await.unwrap_or_default();
-        crate::unshare_write_access(user, parent_path, parent.capability(), name, users, self.store.clone(), self.mutable.as_ref())
-            .await?;
+        let net = self.buffer();
+        crate::unshare_write_access(user, parent_path, parent.capability(), name, users, net.storage(), net.pointers().as_ref()).await?;
+        net.commit_atomically(&user.identity).await?;
         if let Some(quota) = quotas.get(&old_writer) {
             if let Some(moved) = self.get_by_path(path).await? {
                 crate::writer_quota::set_writer_quota(&user.signer, &moved.capability().writer, Some(*quota), self.poster.as_ref())
@@ -1354,9 +1416,20 @@ impl UserContext {
     }
 
     /// Ensure the item at `path` is in its own writing space, so a writable link or
-    /// share can be granted to it. If it moves, every existing share and link to it
-    /// is re-sent to the new capability.
+    /// share can be granted to it. If it moves, so does everything in it, so every
+    /// existing share and link to any of it is re-sent.
     async fn split_into_own_writing_space(&self, path: &str) -> Result<AbsoluteCapability> {
+        let Some(_paused) = self.mutable.pause_commits() else {
+            // not buffered yet
+            let (ctx, net) = self.buffered();
+            let writable_cap = ctx.split_and_reshare(path).await?;
+            net.commit_atomically(&self.require_user()?.identity).await?;
+            return Ok(writable_cap);
+        };
+        self.split_and_reshare(path).await
+    }
+
+    async fn split_and_reshare(&self, path: &str) -> Result<AbsoluteCapability> {
         let (parent_path, name) = match path.rsplit_once('/') {
             Some((p, n)) => (p, n),
             None => ("", path),
@@ -1383,7 +1456,7 @@ impl UserContext {
             ));
         }
         if writable_cap.writer != before {
-            self.reshare_all_shares_and_links(path).await?;
+            self.reshare_all_shares_and_links_recursive(path).await?;
         }
         Ok(writable_cap)
     }
@@ -1664,8 +1737,20 @@ impl UserContext {
     /// its members (`deleteSecretLinkFrom`). Deleting the champ entry only stops new
     /// visitors: anyone who opened the link holds its capabilities, so they are only
     /// revoked by rotating keys. The records go first, or the rotation would send
-    /// this link again.
+    /// this link again. It is all one commit, so a failure leaves the link as it was.
     pub async fn delete_secret_link_from(&self, label: i64, member_paths: &[String]) -> Result<()> {
+        let Some(_paused) = self.mutable.pause_commits() else {
+            // not buffered yet
+            let (ctx, net) = self.buffered();
+            let quotas = ctx.delete_link_and_revoke(label, member_paths).await?;
+            net.commit_atomically(&self.require_user()?.identity).await?;
+            return self.carry_over_quotas(quotas).await;
+        };
+        self.delete_link_and_revoke(label, member_paths).await?;
+        Ok(())
+    }
+
+    async fn delete_link_and_revoke(&self, label: i64, member_paths: &[String]) -> Result<Vec<MovedQuota>> {
         let recorded = self.recorded_link(label, member_paths).await?;
         let members = match &recorded {
             Some(r) => self.link_members(r).await?,
@@ -1703,19 +1788,39 @@ impl UserContext {
         Ok(())
     }
 
-    /// After a target's keys rotate, re-send every recorded read/write share and
-    /// re-mint every recorded secret link so they point at the new capability
-    /// (Java `reSendAllSharesAndLinksRecursive` → `reshareAndUpdateLinks`).
-    async fn reshare_all_shares_and_links(&self, path: &str) -> Result<()> {
-        self.reshare_with(path, &mut std::collections::HashSet::new()).await
+    /// Forget who home-relative `path` and everything below it was shared with, once it's
+    /// deleted, so they aren't sent whatever is put there next. It's taken out of any links,
+    /// and those with nothing left in them are deleted. `FileWrapper.remove` deletes them
+    /// all, but then what else was in them couldn't be revoked by deleting the link.
+    pub(crate) async fn forget_shares(&self, path: &str) -> Result<()> {
+        let user = self.require_user()?;
+        let prefix = format!("{path}/");
+        for link in crate::social::links_at_or_below(user, path, self.store.clone(), self.mutable.as_ref()).await? {
+            let elsewhere: Vec<String> = link
+                .members
+                .iter()
+                .filter_map(|m| self.home_relative(&m.path).ok())
+                .filter(|p| p != path && !p.starts_with(&prefix))
+                .collect();
+            let left = if elsewhere.is_empty() { Vec::new() } else { self.link_members(&link).await? };
+            if left.is_empty() {
+                self.forget_secret_link(link.label, &elsewhere).await?;
+            } else {
+                let paths: Vec<String> = left.iter().map(|m| m.path.clone()).collect();
+                let writable = left.into_iter().filter(|m| m.writable).map(|m| m.path).collect();
+                self.mint_link(&paths, &writable, link).await?;
+            }
+        }
+        crate::social::clear_shared_with(user, path, self.store.clone(), self.mutable.as_ref()).await
     }
 
-    /// [`Self::reshare_all_shares_and_links`] for `path` and everything shared below
-    /// it, whose keys a rotation of `path` changed too. A link is sent once, however
-    /// many of its members are below.
+    /// After the capabilities of `path` and everything below it change, re-send every
+    /// recorded read/write share of them, and re-mint every recorded secret link, so
+    /// they point at the new ones (`reSendAllSharesAndLinksRecursive`). A link is sent
+    /// once, however many of its members are below.
     pub(crate) async fn reshare_all_shares_and_links_recursive(&self, path: &str) -> Result<()> {
         let user = self.require_user()?;
-        let trimmed = path.trim_matches('/');
+        let trimmed = path.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/");
         let prefix = format!("{trimmed}/");
         let mut targets: Vec<String> = Vec::new();
         for (dir, state) in crate::get_all_shares(user, self.store.clone(), self.mutable.as_ref()).await? {
