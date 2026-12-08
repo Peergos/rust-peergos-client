@@ -297,6 +297,9 @@ impl ContentAddressedStorage for BufferedStorage {
     async fn link_host(&self, owner: &PublicKeyHash) -> Result<String> {
         self.target.link_host(owner).await
     }
+    fn unbuffered(&self) -> Option<Arc<dyn ContentAddressedStorage>> {
+        Some(self.target.clone())
+    }
 
     async fn get_size(&self, owner: &PublicKeyHash, block: &Multihash) -> Result<Option<u64>> {
         if block.is_identity() {
@@ -387,6 +390,8 @@ pub struct BufferedPointers {
     /// Bumped whenever buffered updates are committed or dropped, so a
     /// [`Checkpoint`] taken before then knows the buffer it describes is gone.
     generation: std::sync::atomic::AtomicU64,
+    /// See [`MutablePointers::rely_on`].
+    relied_on: Mutex<HashMap<PublicKeyHash, HashSet<Vec<u8>>>>,
 }
 
 /// The buffered pointer updates at a moment, to discard any made after it.
@@ -403,9 +408,27 @@ struct AutoCommit {
     safe: Arc<AtomicBool>,
 }
 
+/// Stops automatic commits until dropped. See [`MutablePointers::pause_commits`].
+pub struct PausedCommits {
+    safe: Arc<AtomicBool>,
+    was_safe: bool,
+}
+
+impl Drop for PausedCommits {
+    fn drop(&mut self) {
+        self.safe.store(self.was_safe, Ordering::SeqCst);
+    }
+}
+
 impl BufferedPointers {
     pub fn new(target: Arc<dyn MutablePointers>) -> BufferedPointers {
-        BufferedPointers { target, updates: Mutex::new(Vec::new()), auto: None, generation: Default::default() }
+        BufferedPointers {
+            target,
+            updates: Mutex::new(Vec::new()),
+            auto: None,
+            generation: Default::default(),
+            relied_on: Default::default(),
+        }
     }
 
     /// A buffered-pointers that auto-flushes the shared block buffer once it reaches
@@ -421,6 +444,7 @@ impl BufferedPointers {
             updates: Mutex::new(Vec::new()),
             auto: Some(AutoCommit { blocks, buffer_size, safe }),
             generation: Default::default(),
+            relied_on: Default::default(),
         }
     }
 
@@ -438,7 +462,7 @@ impl BufferedPointers {
         if self.roots().is_empty() {
             return Ok(());
         }
-        flush(&auto.blocks, self, owner).await
+        flush(&auto.blocks, self, owner, false).await
     }
 
     pub fn is_empty(&self) -> bool {
@@ -447,6 +471,7 @@ impl BufferedPointers {
 
     pub fn clear(&self) {
         self.updates.lock().unwrap().clear();
+        self.relied_on.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -547,7 +572,9 @@ impl BufferedPointers {
         };
         // 3-way merge the writer's champ tree and re-point at the merge. By now the
         // buffered blocks (including `ours`) have been flushed to the target.
-        let merged_wd = champ_merge::merge_writer_data(owner, &w.signer, &base, &ours, &theirs, blocks.target(), tid).await?;
+        let relied_on = self.relied_on.lock().unwrap().get(&w.writer).cloned().unwrap_or_default();
+        let merged_wd =
+            champ_merge::merge_writer_data(owner, &w.signer, &base, &ours, &theirs, &relied_on, blocks.target(), tid).await?;
         let merged_root = crate::storage::put_block_signed(blocks.target().as_ref(), owner, &w.signer, merged_wd, tid).await?;
         let seq = remote.sequence.map(|s| s + 1);
         let resolved = PointerUpdate::new(remote.updated.clone(), Some(merged_root), seq);
@@ -571,6 +598,40 @@ impl MutablePointers for BufferedPointers {
 
     async fn get_pointer(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> Result<Option<Vec<u8>>> {
         self.target.get_pointer(owner, writer).await
+    }
+
+    fn invalidate(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) {
+        self.target.invalidate(owner, writer);
+    }
+
+    fn unbuffered(&self) -> Option<Arc<dyn MutablePointers>> {
+        Some(self.target.clone())
+    }
+
+    fn rebase(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, committed: &PointerUpdate) -> bool {
+        let mut list = self.updates.lock().unwrap();
+        let mut updates: Vec<&mut WriterUpdate> = list.iter_mut().filter(|w| &w.owner == owner && &w.writer == writer).collect();
+        let Some(first) = updates.first_mut() else { return false };
+        // if not, another session's update came first, which these should conflict with
+        if first.update.original == committed.original {
+            first.update.original = committed.updated.clone();
+            let mut sequence = committed.sequence;
+            for w in updates {
+                sequence = PointerUpdate::increment(sequence);
+                w.update.sequence = sequence;
+            }
+        }
+        true
+    }
+
+    fn rely_on(&self, writer: &PublicKeyHash, map_key: &[u8]) {
+        self.relied_on.lock().unwrap().entry(writer.clone()).or_default().insert(map_key.to_vec());
+    }
+
+    fn pause_commits(&self) -> Option<PausedCommits> {
+        let safe = self.auto.as_ref().map(|auto| auto.safe.clone()).unwrap_or_default();
+        let was_safe = safe.swap(false, Ordering::SeqCst);
+        Some(PausedCommits { safe, was_safe })
     }
 
     /// Buffer the update instead of writing it (`BufferedPointers.addWrite`).
@@ -620,15 +681,21 @@ impl MutablePointers for BufferedPointers {
 }
 
 /// Commit every owner's buffered writes, one owner and transaction at a time, then
-/// drop whatever the commits did not reach.
-async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_owner: &PublicKeyHash) -> Result<()> {
+/// drop whatever the commits did not reach. See [`BufferedNetwork::commit_atomically`].
+async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_owner: &PublicKeyHash, atomic: bool) -> Result<()> {
     let mut owners = pointers.owners();
     if owners.is_empty() {
         owners.push(default_owner.clone());
     }
     for owner in owners {
+        let together = atomic && condense(pointers.writes_for(&owner)).len() > 1;
         if !blocks.bulk_unsupported.lock().unwrap().contains(&owner) {
-            match bulk_commit_owner(blocks, pointers, &owner).await {
+            let result = bulk_commit_owner(blocks, pointers, &owner).await;
+            // even if it failed, as it may have landed and only the reply been lost
+            for w in pointers.writes_for(&owner) {
+                pointers.invalidate(&owner, &w.writer);
+            }
+            match result {
                 Ok(()) => {
                     pointers.drop_owner(&owner);
                     continue;
@@ -637,10 +704,15 @@ async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_ow
                 Err(e) if bulk::is_unimplemented(&e) => {
                     blocks.bulk_unsupported.lock().unwrap().insert(owner.clone());
                 }
-                // nothing was applied; the old path resolves the conflict with a merge
-                Err(e) if bulk::is_pointer_cas_failure(&e) => {}
+                // nothing was applied; the old path resolves the conflict with a merge, but
+                // commits each writer separately
+                Err(e) if bulk::is_pointer_cas_failure(&e) && !together => {}
                 Err(e) => return Err(e),
             }
+        }
+        if together {
+            commit_together(blocks, pointers, &owner).await?;
+            continue;
         }
         let roots = pointers.roots_for(&owner);
         let tid = blocks.target().start_transaction(&owner).await?;
@@ -650,6 +722,31 @@ async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_ow
     }
     blocks.clear();
     pointers.clear();
+    Ok(())
+}
+
+/// Update all of `owner`'s writers at once on a server without bulk commits
+/// (`LegacyBulkCommitter`).
+async fn commit_together(blocks: &BufferedStorage, pointers: &BufferedPointers, owner: &PublicKeyHash) -> Result<()> {
+    let writes = condense(pointers.writes_for(owner));
+    let roots: Vec<Cid> = writes.iter().filter_map(|w| w.update.updated.clone()).collect();
+    let mut updates = Vec::with_capacity(writes.len());
+    for w in writes {
+        let signed = w.signer.secret.sign_message(&w.update.serialize(), crate::keys::SigningDomain::Pointer)?;
+        updates.push(SignedPointerUpdate::new(w.writer, signed));
+    }
+    let target = blocks.target();
+    let tid = target.start_transaction(owner).await?;
+    let updated = async {
+        blocks.commit_blocks(owner, &roots, &tid).await?;
+        pointers.target.set_pointers(owner, updates).await
+    }
+    .await;
+    let _ = target.close_transaction(owner, &tid).await;
+    if !updated? {
+        return Err(Error::Protocol("pointer updates rejected (concurrent modification?)".into()));
+    }
+    pointers.drop_owner(owner);
     Ok(())
 }
 
@@ -671,11 +768,24 @@ impl Signers<'_> {
     }
 }
 
+/// One update for each writer: a bulk commit checks them all against what was committed
+/// before it, so a second couldn't follow on from the first.
+fn condense(updates: Vec<WriterUpdate>) -> Vec<WriterUpdate> {
+    let mut condensed: Vec<WriterUpdate> = Vec::new();
+    for w in updates {
+        match condensed.iter_mut().find(|first| first.writer == w.writer) {
+            Some(first) => first.update.updated = w.update.updated,
+            None => condensed.push(w),
+        }
+    }
+    condensed
+}
+
 /// Send `owner`'s buffered writes as one `bulk/commit` (`ServerBulkCommitter`):
 /// blocks too large to travel inline are written first under a transaction, and a
 /// commit too big for one call is split.
 async fn bulk_commit_owner(blocks: &BufferedStorage, pointers: &BufferedPointers, owner: &PublicKeyHash) -> Result<()> {
-    let writes = pointers.writes_for(owner);
+    let writes = condense(pointers.writes_for(owner));
     if writes.is_empty() {
         return Ok(());
     }
@@ -989,10 +1099,22 @@ impl BufferedNetwork {
     /// committed roots, bulk-write them, then commit the pointers. Each owner's
     /// writes go to that owner's server; `owner` is used if nothing records one.
     pub async fn commit(&self, owner: &PublicKeyHash) -> Result<()> {
+        self.flush(owner, false).await
+    }
+
+    /// Like [`commit`](Self::commit), for updates to several writers that only make sense
+    /// together. If they conflict with someone else's, it fails with nothing committed
+    /// (as `BufferedNetworkAccess.commitWrites`), rather than merging each writer's in turn.
+    /// Each owner's updates are still committed separately.
+    pub async fn commit_atomically(&self, owner: &PublicKeyHash) -> Result<()> {
+        self.flush(owner, true).await
+    }
+
+    async fn flush(&self, owner: &PublicKeyHash, atomic: bool) -> Result<()> {
         if self.blocks.is_empty() && self.pointers.is_empty() {
             return Ok(());
         }
-        flush(&self.blocks, &self.pointers, owner).await
+        flush(&self.blocks, &self.pointers, owner, atomic).await
     }
 
     pub fn force_clear(&self) {

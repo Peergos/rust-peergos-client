@@ -244,6 +244,10 @@ pub(crate) async fn reparent_writing_space(
 /// space, into a new writing space without changing any key. Returns its writable
 /// capability, which differs from the old one only in its writer. A child that
 /// already has its own writing space is returned as it is.
+///
+/// This makes several commits, and another session's changes between them can be lost. To
+/// make them one, pass the storage and pointers of a [`BufferedNetwork`], then call
+/// [`BufferedNetwork::commit_atomically`], as [`UserContext::share_write_access`] does.
 pub async fn move_to_new_writing_space(
     parent_cap: &AbsoluteCapability,
     child_name: &str,
@@ -252,6 +256,9 @@ pub async fn move_to_new_writing_space(
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<AbsoluteCapability> {
+    let mutable = &Snapshot::new(mutable);
+    // If buffered, commit it all together, however large.
+    let _paused = mutable.pause_commits();
     let entry = list_directory(parent_cap, store.clone(), mutable)
         .await?
         .into_iter()
@@ -282,13 +289,9 @@ pub async fn move_to_new_writing_space(
     let mut subtree = Subtree::default();
     collect_subtree(&entry.cap, &old_champ, &mut subtree, &store, mutable).await?;
 
-    let new_pair = SigningKeyPair::random_writer()?;
     let tid = store.start_transaction(&owner).await?;
-    let new_hash = put_signing_key(store.as_ref(), &owner, &old_signer, &new_pair.public, &tid).await?;
-    let new_signer = SigningPrivateKeyAndPublicHash::new(new_hash.clone(), new_pair.secret);
-    // the server checks ownership on every write, so this goes before any block
-    // signed by the new writer
-    add_owned_writer(&owner, &old_signer, &new_signer, &store, mutable, &tid).await?;
+    let new_signer = new_writer(&owner, &old_signer, &store, mutable, &tid).await?;
+    let new_hash = new_signer.public_key_hash.clone();
 
     // the root's parent becomes the link node that will name it in the parent
     let link_keys = LinkNodeKeys::random()?;
@@ -300,9 +303,7 @@ pub async fn move_to_new_writing_space(
     )?;
     let root_cid = put_block_signed(store.as_ref(), &owner, &new_signer, new_root.to_cbor().to_bytes(), &tid).await?;
 
-    let owned_root = put_block_signed(store.as_ref(), &owner, &new_signer, Champ::empty().serialize(), &tid).await?;
-    let tree_root = put_block_signed(store.as_ref(), &owner, &new_signer, Champ::empty().serialize(), &tid).await?;
-    let mut tree = ChampWrapper::create(owner.clone(), tree_root, None, store.clone(), identity_key_hasher()).await?;
+    let (pointer, wd, mut tree) = open_champ(&owner, &new_hash, "tree", &store, mutable).await?;
     for (map_key, value) in &subtree.entries {
         let value = if map_key == &entry.cap.map_key {
             CborObject::MerkleLink(root_cid.to_bytes())
@@ -311,18 +312,7 @@ pub async fn move_to_new_writing_space(
         };
         tree.put(&new_signer, map_key, &None, Some(value), &tid).await?;
     }
-    let wd = CborObject::map()
-        .put("controller", new_hash.to_cbor())
-        .put("owned", CborObject::MerkleLink(owned_root.to_bytes()))
-        .put("tree", CborObject::MerkleLink(tree.root_hash().to_bytes()))
-        .build();
-    let wd_cid = put_block_signed(store.as_ref(), &owner, &new_signer, wd.to_bytes(), &tid).await?;
-    if !mutable
-        .set_pointer_update(&owner, &new_signer, &PointerUpdate::new(None, Some(wd_cid), PointerUpdate::increment(None)))
-        .await?
-    {
-        return Err(Error::Protocol("new writer pointer rejected".into()));
-    }
+    commit_champ(&owner, &new_signer, "tree", &pointer, &wd, &tree, &store, mutable, &tid).await?;
     let new_cap = AbsoluteCapability::new(
         owner.clone(),
         new_hash.clone(),
@@ -814,9 +804,38 @@ pub(crate) async fn open_tree(
     open_champ(owner, writer, "tree", store, mutable).await
 }
 
+/// A new writer owned by `parent` (`initAndAuthoriseSigner`). This is never buffered: a large
+/// commit is sent in several calls, and the server only takes the early ones from writers it
+/// already knows. The writer starts out empty, so if what it's for then fails, nothing has
+/// been lost.
+pub(crate) async fn new_writer(
+    owner: &PublicKeyHash,
+    parent: &SigningPrivateKeyAndPublicHash,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+    tid: &TransactionId,
+) -> Result<SigningPrivateKeyAndPublicHash> {
+    let unbuffered = store.unbuffered().zip(mutable.unbuffered());
+    let (target_store, target_mutable) = match &unbuffered {
+        Some((store, mutable)) => (store, mutable.as_ref()),
+        None => (store, mutable),
+    };
+    let pair = SigningKeyPair::random_writer()?;
+    let hash = put_signing_key(target_store.as_ref(), owner, parent, &pair.public, tid).await?;
+    let signer = SigningPrivateKeyAndPublicHash::new(hash, pair.secret);
+    init_writer(owner, parent, &signer, target_store, target_mutable, tid).await?;
+    if unbuffered.is_some() {
+        let committed = target_mutable.get_pointer_target(owner, &parent.public_key_hash, target_store.as_ref()).await?;
+        if mutable.rebase(owner, &parent.public_key_hash, &committed) {
+            add_owned_writer(owner, parent, &signer, store, mutable, tid).await?;
+        }
+    }
+    Ok(signer)
+}
+
 /// Make `child` a writer owned by `parent`, with empty champs
 /// (`initAndAuthoriseSigner`, after its key is stored).
-pub(crate) async fn init_writer(
+async fn init_writer(
     owner: &PublicKeyHash,
     parent: &SigningPrivateKeyAndPublicHash,
     child: &SigningPrivateKeyAndPublicHash,
