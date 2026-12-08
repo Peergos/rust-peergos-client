@@ -27,8 +27,8 @@ struct WriterChanges {
     removes: Vec<Vec<u8>>,
 }
 
-/// The rotation's writes, applied to each writer's champ in one commit at the end,
-/// and its reads, all of the tree as it was before.
+/// The rotation's writes, applied to each writer's champ at the end, and its reads, all
+/// of the tree as it was before.
 pub(crate) struct Rotation<'a> {
     owner: PublicKeyHash,
     mirror_bat: Option<BatId>,
@@ -89,12 +89,20 @@ impl<'a> Rotation<'a> {
         fetch_chunk_node(champ, cap, &cap.map_key, &cap.bat, self.store.as_ref()).await
     }
 
-    /// A new writer owned by `parent` (`initAndAuthoriseSigner`).
+    /// A new writer owned by `parent` (`initAndAuthoriseSigner`). This isn't buffered if it
+    /// doesn't have to be: a large commit is sent in several calls, and the server only
+    /// takes the early ones from writers it already knows. The writer starts out empty, so
+    /// if the rotation then fails, nothing has been lost.
     pub(crate) async fn new_writer(&mut self, parent: &SigningPrivateKeyAndPublicHash) -> Result<SigningPrivateKeyAndPublicHash> {
+        let unbuffered = self.store.unbuffered().zip(self.mutable.unbuffered());
+        let (store, mutable) = match &unbuffered {
+            Some((store, mutable)) => (store, mutable.as_ref()),
+            None => (self.store, self.mutable),
+        };
         let pair = SigningKeyPair::random_writer()?;
-        let hash = put_signing_key(self.store.as_ref(), &self.owner, parent, &pair.public, &self.tid).await?;
+        let hash = put_signing_key(store.as_ref(), &self.owner, parent, &pair.public, &self.tid).await?;
         let signer = SigningPrivateKeyAndPublicHash::new(hash, pair.secret);
-        writing_space::init_writer(&self.owner, parent, &signer, self.store, self.mutable, &self.tid).await?;
+        writing_space::init_writer(&self.owner, parent, &signer, store, mutable, &self.tid).await?;
         Ok(signer)
     }
 
@@ -347,29 +355,44 @@ impl<'a> Rotation<'a> {
         Ok(CapAndSigner { cap: fresh(signer.public_key_hash.clone())?, signer })
     }
 
-    /// Apply every writer's changes: the new nodes in, the old ones out. Returns the
-    /// signers that were replaced.
-    pub(crate) async fn commit(self) -> Result<Vec<SigningPrivateKeyAndPublicHash>> {
+    /// Add every writer's new nodes. Once they are linked to, the old ones can be removed
+    /// with [`remove_old`](Self::remove_old). In that order, an interruption can't lose both.
+    pub(crate) async fn add_new(&self) -> Result<()> {
         for writer in &self.order {
-            let changes = &self.changes[writer];
-            let signer = changes.signer.as_ref().expect("touched writers have a signer");
-            let (pointer, wd, mut tree) = writing_space::open_tree(&self.owner, writer, self.store, self.mutable).await?;
-            for mk in &changes.removes {
-                champ_remove_entry(&mut tree, signer, mk, &self.tid).await?;
-            }
-            for (mk, cid) in &changes.puts {
-                let current = tree.get(mk).await?;
-                tree.put(signer, mk, &current, Some(CborObject::MerkleLink(cid.to_bytes())), &self.tid).await?;
-            }
-            let new_wd = writer_data_with_tree(&wd, tree.root_hash())?;
-            let new_wd_cid = put_block_signed(self.store.as_ref(), &self.owner, signer, new_wd.to_bytes(), &self.tid).await?;
-            let update = PointerUpdate::new(pointer.updated.clone(), Some(new_wd_cid), PointerUpdate::increment(pointer.sequence));
-            if !self.mutable.set_pointer_update(&self.owner, signer, &update).await? {
-                return Err(Error::Protocol(format!("pointer update for {writer} rejected during a rotation")));
-            }
+            self.update_tree(writer, &self.changes[writer].puts, &[]).await?;
+        }
+        Ok(())
+    }
+
+    /// Remove every writer's old nodes. Returns the signers that were replaced.
+    pub(crate) async fn remove_old(self) -> Result<Vec<SigningPrivateKeyAndPublicHash>> {
+        for writer in &self.order {
+            self.update_tree(writer, &[], &self.changes[writer].removes).await?;
         }
         self.store.close_transaction(&self.owner, &self.tid).await?;
         Ok(self.old_signers)
+    }
+
+    async fn update_tree(&self, writer: &PublicKeyHash, puts: &[(Vec<u8>, Cid)], removes: &[Vec<u8>]) -> Result<()> {
+        if puts.is_empty() && removes.is_empty() {
+            return Ok(());
+        }
+        let signer = self.changes[writer].signer.as_ref().expect("touched writers have a signer");
+        let (pointer, wd, mut tree) = writing_space::open_tree(&self.owner, writer, self.store, self.mutable).await?;
+        for mk in removes {
+            champ_remove_entry(&mut tree, signer, mk, &self.tid).await?;
+        }
+        for (mk, cid) in puts {
+            let current = tree.get(mk).await?;
+            tree.put(signer, mk, &current, Some(CborObject::MerkleLink(cid.to_bytes())), &self.tid).await?;
+        }
+        let new_wd = writer_data_with_tree(&wd, tree.root_hash())?;
+        let new_wd_cid = put_block_signed(self.store.as_ref(), &self.owner, signer, new_wd.to_bytes(), &self.tid).await?;
+        let update = PointerUpdate::new(pointer.updated.clone(), Some(new_wd_cid), PointerUpdate::increment(pointer.sequence));
+        if !self.mutable.set_pointer_update(&self.owner, signer, &update).await? {
+            return Err(Error::Protocol(format!("pointer update for {writer} rejected during a rotation")));
+        }
+        Ok(())
     }
 }
 
@@ -466,7 +489,7 @@ pub(crate) async fn rotate_child(
         rot.touch(&parent_cap.writer, &parent_signer).removes.push(in_parent.cap.map_key.clone());
     }
     let rotated = std::mem::take(&mut rot.rotated_signers);
-    let old_signers = rot.commit().await?;
+    rot.add_new().await?;
 
     if own_space {
         // the link node lives in the parent's writing space, which keeps rename access there
@@ -475,6 +498,7 @@ pub(crate) async fn rotate_child(
     } else {
         replace_child_link(parent_cap, child_name, &new_us.cap, &props, &parent_signer, mirror_bat, store, mutable).await?;
     }
+    let old_signers = rot.remove_old().await?;
     retire_writers(parent_cap, &parent_signer, &old_signers, store, mutable).await?;
     Ok((new_us.cap, rotated))
 }
@@ -491,7 +515,8 @@ async fn retire_writers(
     if old.is_empty() {
         return Ok(());
     }
-    for s in old {
+    // the innermost first, as emptying a writer stops those it owns being updated
+    for s in old.iter().rev() {
         delete_writer_subspace(&parent_cap.owner, s, store, mutable).await?;
     }
     let tid = store.start_transaction(&parent_cap.owner).await?;
@@ -567,7 +592,7 @@ pub(crate) async fn move_rotating_keys(
     if in_parent_props.is_link {
         rot.touch(&source_parent.writer, &from).removes.push(child.cap.map_key.clone());
     }
-    let old_signers = rot.commit().await?;
+    rot.add_new().await?;
 
     let ctx = begin_dir_write(target_dir, Some(to), mirror_bat, store, mutable).await?;
     let link = NamedRelativeCapability {
@@ -579,6 +604,7 @@ pub(crate) async fn move_rotating_keys(
     };
     finish_dir_write(ctx, target_dir, store, mutable, link).await?;
     remove_child_link(source_parent, name, entry_signer, mirror_bat, store.clone(), mutable).await?;
+    let old_signers = rot.remove_old().await?;
     retire_writers(source_parent, &from, &old_signers, store, mutable).await?;
     Ok(new_us.cap)
 }

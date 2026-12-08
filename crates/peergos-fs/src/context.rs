@@ -1033,6 +1033,14 @@ impl UserContext {
         Ok(())
     }
 
+    /// For writes that only make sense together, to finish with
+    /// [`commit_atomically`](peergos_core::BufferedNetwork::commit_atomically).
+    fn buffer(&self) -> peergos_core::BufferedNetwork {
+        let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
+        net.disable_commits();
+        net
+    }
+
     async fn rotate_for_link(&self, path: &str, writable: bool) -> Result<()> {
         if !writable && self.is_public(path).await? {
             return Ok(());
@@ -1049,13 +1057,13 @@ impl UserContext {
         let mb = user.mirror_bat_id();
         let rotate_signers = writable;
         let quotas = if rotate_signers { self.writer_quota_map().await.unwrap_or_default() } else { Default::default() };
-        let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
+        let net = self.buffer();
         let bstore: Arc<dyn ContentAddressedStorage> = net.storage();
         let (_, rotated) = crate::rotate::rotate_child(
             parent.capability(), name, parent.signer().cloned(), rotate_signers, mb.as_ref(), &bstore, net.pointers().as_ref(),
         )
         .await?;
-        net.commit(&user.identity).await?;
+        net.commit_atomically(&user.identity).await?;
         for (old_writer, new_writer) in rotated {
             if let Some(quota) = quotas.get(&old_writer) {
                 crate::writer_quota::set_writer_quota(&user.signer, &new_writer, Some(*quota), self.poster.as_ref()).await?;
@@ -1183,8 +1191,9 @@ impl UserContext {
             .get_by_path(parent_path)
             .await?
             .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
-        crate::unshare_read_access(user, parent_path, parent.capability(), name, users, self.store.clone(), self.mutable.as_ref())
-            .await
+        let net = self.buffer();
+        crate::unshare_read_access(user, parent_path, parent.capability(), name, users, net.storage(), net.pointers().as_ref()).await?;
+        net.commit_atomically(&user.identity).await
     }
 
     /// Revoke write access to the item at home-relative `path` from `users`, which
@@ -1205,8 +1214,9 @@ impl UserContext {
             .writer
             .clone();
         let quotas = self.writer_quota_map().await.unwrap_or_default();
-        crate::unshare_write_access(user, parent_path, parent.capability(), name, users, self.store.clone(), self.mutable.as_ref())
-            .await?;
+        let net = self.buffer();
+        crate::unshare_write_access(user, parent_path, parent.capability(), name, users, net.storage(), net.pointers().as_ref()).await?;
+        net.commit_atomically(&user.identity).await?;
         if let Some(quota) = quotas.get(&old_writer) {
             if let Some(moved) = self.get_by_path(path).await? {
                 crate::writer_quota::set_writer_quota(&user.signer, &moved.capability().writer, Some(*quota), self.poster.as_ref())
