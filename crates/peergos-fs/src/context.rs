@@ -1050,12 +1050,13 @@ impl UserContext {
         let rotate_signers = writable;
         let quotas = if rotate_signers { self.writer_quota_map().await.unwrap_or_default() } else { Default::default() };
         let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
+        net.disable_commits();
         let bstore: Arc<dyn ContentAddressedStorage> = net.storage();
         let (_, rotated) = crate::rotate::rotate_child(
             parent.capability(), name, parent.signer().cloned(), rotate_signers, mb.as_ref(), &bstore, net.pointers().as_ref(),
         )
         .await?;
-        net.commit(&user.identity).await?;
+        net.commit_atomically(&user.identity).await?;
         for (old_writer, new_writer) in rotated {
             if let Some(quota) = quotas.get(&old_writer) {
                 crate::writer_quota::set_writer_quota(&user.signer, &new_writer, Some(*quota), self.poster.as_ref()).await?;

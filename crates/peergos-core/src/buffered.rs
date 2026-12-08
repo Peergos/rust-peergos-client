@@ -297,6 +297,9 @@ impl ContentAddressedStorage for BufferedStorage {
     async fn link_host(&self, owner: &PublicKeyHash) -> Result<String> {
         self.target.link_host(owner).await
     }
+    fn unbuffered(&self) -> Option<Arc<dyn ContentAddressedStorage>> {
+        Some(self.target.clone())
+    }
 
     async fn get_size(&self, owner: &PublicKeyHash, block: &Multihash) -> Result<Option<u64>> {
         if block.is_identity() {
@@ -450,7 +453,7 @@ impl BufferedPointers {
         if self.roots().is_empty() {
             return Ok(());
         }
-        flush(&auto.blocks, self, owner).await
+        flush(&auto.blocks, self, owner, false).await
     }
 
     pub fn is_empty(&self) -> bool {
@@ -589,6 +592,10 @@ impl MutablePointers for BufferedPointers {
         self.target.invalidate(owner, writer);
     }
 
+    fn unbuffered(&self) -> Option<Arc<dyn MutablePointers>> {
+        self.is_empty().then(|| self.target.clone())
+    }
+
     fn pause_commits(&self) -> Option<PausedCommits> {
         let safe = self.auto.as_ref().map(|auto| auto.safe.clone()).unwrap_or_default();
         let was_safe = safe.swap(false, Ordering::SeqCst);
@@ -642,8 +649,8 @@ impl MutablePointers for BufferedPointers {
 }
 
 /// Commit every owner's buffered writes, one owner and transaction at a time, then
-/// drop whatever the commits did not reach.
-async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_owner: &PublicKeyHash) -> Result<()> {
+/// drop whatever the commits did not reach. See [`BufferedNetwork::commit_atomically`].
+async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_owner: &PublicKeyHash, atomic: bool) -> Result<()> {
     let mut owners = pointers.owners();
     if owners.is_empty() {
         owners.push(default_owner.clone());
@@ -664,8 +671,9 @@ async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_ow
                 Err(e) if bulk::is_unimplemented(&e) => {
                     blocks.bulk_unsupported.lock().unwrap().insert(owner.clone());
                 }
-                // nothing was applied; the old path resolves the conflict with a merge
-                Err(e) if bulk::is_pointer_cas_failure(&e) => {}
+                // nothing was applied; the old path resolves the conflict with a merge, but
+                // commits each writer separately
+                Err(e) if bulk::is_pointer_cas_failure(&e) && !(atomic && condense(pointers.writes_for(&owner)).len() > 1) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -698,11 +706,24 @@ impl Signers<'_> {
     }
 }
 
+/// One update for each writer: a bulk commit checks them all against what was committed
+/// before it, so a second couldn't follow on from the first.
+fn condense(updates: Vec<WriterUpdate>) -> Vec<WriterUpdate> {
+    let mut condensed: Vec<WriterUpdate> = Vec::new();
+    for w in updates {
+        match condensed.iter_mut().find(|first| first.writer == w.writer) {
+            Some(first) => first.update.updated = w.update.updated,
+            None => condensed.push(w),
+        }
+    }
+    condensed
+}
+
 /// Send `owner`'s buffered writes as one `bulk/commit` (`ServerBulkCommitter`):
 /// blocks too large to travel inline are written first under a transaction, and a
 /// commit too big for one call is split.
 async fn bulk_commit_owner(blocks: &BufferedStorage, pointers: &BufferedPointers, owner: &PublicKeyHash) -> Result<()> {
-    let writes = pointers.writes_for(owner);
+    let writes = condense(pointers.writes_for(owner));
     if writes.is_empty() {
         return Ok(());
     }
@@ -1016,10 +1037,23 @@ impl BufferedNetwork {
     /// committed roots, bulk-write them, then commit the pointers. Each owner's
     /// writes go to that owner's server; `owner` is used if nothing records one.
     pub async fn commit(&self, owner: &PublicKeyHash) -> Result<()> {
+        self.flush(owner, false).await
+    }
+
+    /// Like [`commit`](Self::commit), for updates to several writers that only make sense
+    /// together. If they conflict with someone else's, it fails with nothing committed
+    /// (as `BufferedNetworkAccess.commitWrites`), rather than merging each writer's in turn.
+    /// Each owner's updates are still committed separately, as are each writer's on a server
+    /// without bulk commits.
+    pub async fn commit_atomically(&self, owner: &PublicKeyHash) -> Result<()> {
+        self.flush(owner, true).await
+    }
+
+    async fn flush(&self, owner: &PublicKeyHash, atomic: bool) -> Result<()> {
         if self.blocks.is_empty() && self.pointers.is_empty() {
             return Ok(());
         }
-        flush(&self.blocks, &self.pointers, owner).await
+        flush(&self.blocks, &self.pointers, owner, atomic).await
     }
 
     pub fn force_clear(&self) {

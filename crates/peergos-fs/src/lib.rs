@@ -2990,6 +2990,11 @@ fn is_within_subtree<'a>(
 ///   is copied into the target under fresh keys (`copyTo`) and the old one
 ///   deleted. Returns the new cap. Shares to the old cap do not follow — pass
 ///   `keep_access = false` to deliberately drop shares on a same-writer move.
+///
+/// This makes several commits, and an interruption between them can leave the child in
+/// both directories, or neither. To make them one, pass the storage and pointers of a
+/// [`BufferedNetwork`], then call [`BufferedNetwork::commit_atomically`], as
+/// [`FileWrapper::move_child`] does.
 #[allow(clippy::too_many_arguments)]
 pub async fn move_to(
     source_parent_cap: &AbsoluteCapability,
@@ -3043,6 +3048,8 @@ pub async fn move_to_as(
         return Err(Error::Protocol("cannot move a folder into itself or a descendant".into()));
     }
 
+    // If buffered, commit it all together, however large.
+    let paused = mutable.pause_commits();
     // Fast path only when keeping access AND the target shares the source's writer.
     if keep_access && target_dir_cap.writer == source_parent_cap.writer {
         move_fast_path(source_parent_cap, target_dir_cap, &target_node, &child, name, new_name, entry_signer, mirror_bat, store, mutable)
@@ -3059,6 +3066,8 @@ pub async fn move_to_as(
         )
         .await
     } else {
+        // a copy has all the data in it, and is complete before the original goes
+        drop(paused);
         let new_cap = copy_into(target_dir_cap, &child, new_name, entry_signer.clone(), mirror_bat, store.clone(), mutable).await?;
         delete_child(source_parent_cap, name, entry_signer, mirror_bat, store, mutable).await?;
         Ok(new_cap)

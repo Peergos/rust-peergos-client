@@ -179,6 +179,12 @@ pub trait MutablePointers: Send + Sync {
         None
     }
 
+    /// If updates are buffered, what they'll be committed to, unless any are waiting to be:
+    /// they could conflict with one made directly.
+    fn unbuffered(&self) -> Option<Arc<dyn MutablePointers>> {
+        None
+    }
+
     /// Sign and submit a [`PointerUpdate`] as the given writer.
     async fn set_pointer_update(
         &self,
