@@ -720,6 +720,9 @@ impl MockServer {
                     if commit.tid.is_none() {
                         return reject("Blocks committed before the pointer that names them need a transaction!".into());
                     }
+                    if !self.is_authorized(owner, &w.writer).await? {
+                        return reject(format!("Key not allowed to write to this server: {}", w.writer));
+                    }
                     let current = self.current_pointer(owner, &w.writer)?;
                     let expected = WriterCommit::block_list_payload(&cids, PointerUpdate::increment(current.sequence));
                     if !self.verifies(owner, &w.writer, sig, &expected, SigningDomain::BlockList, &call_blocks).await? {
@@ -799,32 +802,50 @@ impl MockServer {
         if !commit.has_pointer_update() {
             self.blocks_only_commits.fetch_add(1, Ordering::SeqCst);
         }
-        let before = self.pointers.lock().unwrap().clone();
+        let mut signed = Vec::new();
+        let mut new_writers = Vec::new();
         for w in &commit.writers {
             let p = match &w.pointer {
                 Some(p) => p,
                 None => continue,
             };
-            // a writer this call creates is authorised by an earlier writer's update naming it
             if !self.is_authorized(owner, &w.writer).await? {
-                *self.pointers.lock().unwrap() = before;
-                return reject(format!("Key not allowed to write to this server: {}", w.writer));
+                new_writers.push(&w.writer);
             }
             if !self.verifies_pointer(owner, &w.writer, &p.signed, &call_blocks).await? {
-                *self.pointers.lock().unwrap() = before;
                 return reject(format!("Invalid pointer signature for {}", w.writer));
             }
-            let current = self.current_pointer(owner, &w.writer)?;
-            if !self.apply_cas(owner, &w.writer, p.signed.clone())? {
+            signed.push((&w.writer, p.signed.clone()));
+        }
+        // Every update is checked against the pointers as they were before the call, so a
+        // writer can only have one (`UserRepository.setPointers`).
+        let before = {
+            let mut pointers = self.pointers.lock().unwrap();
+            for (writer, update) in &signed {
+                let current = match pointers.get(&(pkh_key(owner), pkh_key(writer))) {
+                    Some(p) => parse_pointer_update(writer, p)?,
+                    None => PointerUpdate::empty(),
+                };
+                let claimed = parse_pointer_update(writer, update)?.original;
+                if claimed != current.updated {
+                    let show = |c: &Option<Cid>| c.as_ref().map(|c| c.to_string()).unwrap_or_default();
+                    return reject(format!(
+                        "PointerCAS:{},{},{}",
+                        show(&current.updated),
+                        current.sequence.map(|s| s.to_string()).unwrap_or_default(),
+                        show(&claimed)
+                    ));
+                }
+            }
+            let before = pointers.clone();
+            pointers.extend(signed.into_iter().map(|(writer, update)| ((pkh_key(owner), pkh_key(writer)), update)));
+            before
+        };
+        // a writer this call creates is authorised by another's update naming it
+        for writer in new_writers {
+            if !self.is_authorized(owner, writer).await? {
                 *self.pointers.lock().unwrap() = before;
-                let claimed = parse_pointer_update(&w.writer, &p.signed)?.original;
-                let show = |c: &Option<Cid>| c.as_ref().map(|c| c.to_string()).unwrap_or_default();
-                return reject(format!(
-                    "PointerCAS:{},{},{}",
-                    show(&current.updated),
-                    current.sequence.map(|s| s.to_string()).unwrap_or_default(),
-                    show(&claimed)
-                ));
+                return reject(format!("Key not allowed to write to this server: {writer}"));
             }
         }
         Ok(link_list(&written))
