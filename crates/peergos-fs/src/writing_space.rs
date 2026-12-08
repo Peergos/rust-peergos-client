@@ -166,7 +166,7 @@ async fn commit_champ(
 
 /// Record that `parent` owns `child` (`addOwnedKeyAndCommit`): `child` signs its
 /// owner's key hash, and the proof goes in `parent`'s owned champ.
-async fn add_owned_writer(
+pub(crate) async fn add_owned_writer(
     owner: &PublicKeyHash,
     parent: &SigningPrivateKeyAndPublicHash,
     child: &SigningPrivateKeyAndPublicHash,
