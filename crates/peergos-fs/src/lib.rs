@@ -453,7 +453,7 @@ async fn fetch_chunk_node_verified(
         .get_champ_lookup(&cap.owner, root, std::slice::from_ref(&mirror), None)
         .await?;
     if blocks.is_empty() {
-        cache.put_absent(root, map_key);
+        cache.put_absent(root, map_key, &cap.r_base_key);
         return Ok(None);
     }
     let local = Arc::new(RamStorage::new());
