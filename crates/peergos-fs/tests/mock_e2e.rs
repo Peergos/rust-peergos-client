@@ -4921,7 +4921,7 @@ async fn docs_with_a_writing_space_inside(home: &peergos_fs::FileWrapper, store:
         .unwrap();
 }
 
-/// A server without bulk commits updates each writer in turn, checking it's still allowed.
+/// A server without bulk commits can still update several writers at once.
 #[tokio::test]
 async fn move_rotating_keys_without_bulk_commits() {
     let server = MockServer::new();
@@ -4969,6 +4969,93 @@ async fn moved_file_can_be_renamed_straight_away() {
     dir.rename_child("a.txt", "b.txt").await.unwrap();
     assert!(ctx.get_by_path("a.txt").await.unwrap().is_none());
     assert_eq!(ctx.get_by_path("dir/b.txt").await.unwrap().unwrap().read().await.unwrap(), b"data");
+}
+
+/// Stop sharing a folder, cutting the connection at each commit in turn until it succeeds.
+/// Nothing in the folder may be lost, and trying again must work. There's another writing
+/// space inside it.
+async fn interrupt_unshare(access: peergos_fs::Access, bulk_commits: bool) {
+    use peergos_fs::Access;
+    let server = MockServer::new();
+    if !bulk_commits {
+        server.disable_bulk_endpoints();
+    }
+    let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+    sign_up("alice", "apw", &poster, &store, &mutable).await;
+    sign_up("bob", "bpw", &poster, &store, &mutable).await;
+    befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+    let alice = login("alice", "apw", &poster, &store, &mutable).await;
+    let home = alice.get_home().await.unwrap();
+    let bob = ["bob".to_string()];
+
+    for (nth, reaches_server) in (1..20).flat_map(|nth| [(nth, false), (nth, true)]) {
+        let case = format!("cut at commit {nth}, which reached the server: {reaches_server}");
+        let name = format!("docs-{nth}-{reaches_server}");
+        let docs = home.mkdir(&name).await.unwrap();
+        docs.mkdir("nested").await.unwrap().upload("a.txt", b"data").await.unwrap();
+        peergos_fs::move_dir_to_own_writer(docs.capability(), "nested", docs.signer().cloned(), None, store.clone(), mutable.as_ref())
+            .await
+            .unwrap();
+        match access {
+            Access::Read => {
+                peergos_fs::share_read_access(alice.user().unwrap(), &name, docs.capability(), "bob", store.clone(), mutable.as_ref())
+                    .await
+                    .unwrap()
+            }
+            Access::Write => alice.share_write_access(&name, "bob").await.unwrap(),
+        }
+        let docs = alice.get_by_path(&name).await.unwrap().unwrap();
+        let nested = docs.child("nested").await.unwrap().unwrap();
+        let unshare = || async {
+            match access {
+                Access::Read => alice.unshare_read_access(&name, &bob).await,
+                Access::Write => alice.unshare_write_access(&name, &bob).await,
+            }
+        };
+
+        connection.cut_at(nth, reaches_server);
+        let unshared = unshare().await.is_ok();
+        connection.reconnect();
+        let file_path = format!("{name}/nested/a.txt");
+        if !unshared {
+            let file = alice.get_by_path(&file_path).await.expect(&case).expect(&case);
+            assert_eq!(file.read().await.expect(&case), b"data", "{case}");
+            unshare().await.expect(&case);
+        }
+
+        let file = alice.get_by_path(&file_path).await.expect(&case).expect(&case);
+        assert_eq!(file.read().await.expect(&case), b"data", "{case}");
+        let new_nested = alice.get_by_path(&format!("{name}/nested")).await.expect(&case).expect(&case);
+        new_nested.upload("b.txt", b"more").await.expect(&case);
+        for old in [docs, nested] {
+            let read = peergos_fs::retrieve_file_metadata(old.capability(), store.clone(), mutable.as_ref()).await;
+            assert!(read.is_err(), "{case}: bob still has access to {}", old.name());
+        }
+        if unshared {
+            return;
+        }
+    }
+    panic!("it never succeeded");
+}
+
+#[tokio::test]
+async fn interrupted_unshare_read() {
+    interrupt_unshare(peergos_fs::Access::Read, true).await;
+}
+
+#[tokio::test]
+async fn interrupted_unshare_write() {
+    interrupt_unshare(peergos_fs::Access::Write, true).await;
+}
+
+#[tokio::test]
+async fn interrupted_unshare_read_without_bulk_commits() {
+    interrupt_unshare(peergos_fs::Access::Read, false).await;
+}
+
+#[tokio::test]
+async fn interrupted_unshare_write_without_bulk_commits() {
+    interrupt_unshare(peergos_fs::Access::Write, false).await;
 }
 
 /// Deleting a writable link rotates the keys of what it gave access to, which must not be

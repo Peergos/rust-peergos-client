@@ -656,6 +656,7 @@ async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_ow
         owners.push(default_owner.clone());
     }
     for owner in owners {
+        let together = atomic && condense(pointers.writes_for(&owner)).len() > 1;
         if !blocks.bulk_unsupported.lock().unwrap().contains(&owner) {
             let result = bulk_commit_owner(blocks, pointers, &owner).await;
             // even if it failed, as it may have landed and only the reply been lost
@@ -673,9 +674,13 @@ async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_ow
                 }
                 // nothing was applied; the old path resolves the conflict with a merge, but
                 // commits each writer separately
-                Err(e) if bulk::is_pointer_cas_failure(&e) && !(atomic && condense(pointers.writes_for(&owner)).len() > 1) => {}
+                Err(e) if bulk::is_pointer_cas_failure(&e) && !together => {}
                 Err(e) => return Err(e),
             }
+        }
+        if together {
+            commit_together(blocks, pointers, &owner).await?;
+            continue;
         }
         let roots = pointers.roots_for(&owner);
         let tid = blocks.target().start_transaction(&owner).await?;
@@ -685,6 +690,31 @@ async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_ow
     }
     blocks.clear();
     pointers.clear();
+    Ok(())
+}
+
+/// Update all of `owner`'s writers at once on a server without bulk commits
+/// (`LegacyBulkCommitter`).
+async fn commit_together(blocks: &BufferedStorage, pointers: &BufferedPointers, owner: &PublicKeyHash) -> Result<()> {
+    let writes = condense(pointers.writes_for(owner));
+    let roots: Vec<Cid> = writes.iter().filter_map(|w| w.update.updated.clone()).collect();
+    let mut updates = Vec::with_capacity(writes.len());
+    for w in writes {
+        let signed = w.signer.secret.sign_message(&w.update.serialize(), crate::keys::SigningDomain::Pointer)?;
+        updates.push(SignedPointerUpdate::new(w.writer, signed));
+    }
+    let target = blocks.target();
+    let tid = target.start_transaction(owner).await?;
+    let updated = async {
+        blocks.commit_blocks(owner, &roots, &tid).await?;
+        pointers.target.set_pointers(owner, updates).await
+    }
+    .await;
+    let _ = target.close_transaction(owner, &tid).await;
+    if !updated? {
+        return Err(Error::Protocol("pointer updates rejected (concurrent modification?)".into()));
+    }
+    pointers.drop_owner(owner);
     Ok(())
 }
 
@@ -1043,8 +1073,7 @@ impl BufferedNetwork {
     /// Like [`commit`](Self::commit), for updates to several writers that only make sense
     /// together. If they conflict with someone else's, it fails with nothing committed
     /// (as `BufferedNetworkAccess.commitWrites`), rather than merging each writer's in turn.
-    /// Each owner's updates are still committed separately, as are each writer's on a server
-    /// without bulk commits.
+    /// Each owner's updates are still committed separately.
     pub async fn commit_atomically(&self, owner: &PublicKeyHash) -> Result<()> {
         self.flush(owner, true).await
     }

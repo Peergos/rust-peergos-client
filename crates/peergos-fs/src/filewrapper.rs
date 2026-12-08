@@ -644,8 +644,7 @@ impl FileWrapper {
     }
 
     /// Move a child of this directory into `target` (`moveTo`), in one commit unless it
-    /// has to be copied, or involves several writers on a server without bulk commits.
-    /// See [`crate::move_to`] for the fast/slow path semantics.
+    /// has to be copied. See [`crate::move_to`] for the fast/slow path semantics.
     pub async fn move_child(&self, name: &str, target: &FileWrapper, keep_access: bool) -> Result<AbsoluteCapability> {
         let child_key = self.child(name).await.ok().flatten().map(|c| c.cap.map_key.clone());
         let src_prior = self.writer_root().await;
