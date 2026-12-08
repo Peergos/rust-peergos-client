@@ -2,7 +2,8 @@
 //!
 //! Ports of `RamUserTests.java` and `UserTests.java` test methods.
 
-use peergos_core::mutable::MutablePointers;
+use peergos_core::keys::PublicKeyHash;
+use peergos_core::mutable::{MutablePointers, SignedPointerUpdate};
 use peergos_core::{ContentAddressedStorage, HttpPoster};
 use peergos_fs::UserContext;
 use peergos_mock_server::MockServer;
@@ -3987,6 +3988,269 @@ async fn uploaded_image_gets_thumbnail() {
 
     let txt = ctx.get_by_path("/dave/notes.txt").await.unwrap().unwrap();
     assert!(txt.properties().thumbnail.is_none(), "a text file should not get a thumbnail");
+}
+
+// ---------------------------------------------------------------------------
+// Replacing a file by uploading over it
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn replaced_file_takes_no_extra_space() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.upload("a.txt", &[1; 1000]).await.unwrap();
+    let usage = ctx.get_usage().await.unwrap();
+
+    home.upload("a.txt", &[2; 1000]).await.unwrap();
+    assert_eq!(ctx.get_usage().await.unwrap(), usage);
+
+    // it can have had more chunks than the new one needs
+    let file = ctx.get_by_path("a.txt").await.unwrap().unwrap();
+    file.append(&vec![3; peergos_fs::LEGACY_CHUNK_SIZE as usize]).await.unwrap();
+    home.upload("a.txt", &[4; 1000]).await.unwrap();
+    assert_eq!(ctx.get_usage().await.unwrap(), usage);
+}
+
+#[tokio::test]
+async fn replaced_file_in_a_folder_upload_takes_no_extra_space() {
+    use peergos_fs::{FileUpload, FolderUpload};
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let folder = |contents| FolderUpload { rel_path: vec![], files: vec![FileUpload::from_bytes("a.txt", vec![contents; 1000])] };
+    home.upload_subtree(vec![folder(1)]).await.unwrap();
+    let usage = ctx.get_usage().await.unwrap();
+
+    home.upload_subtree(vec![folder(2)]).await.unwrap();
+    assert_eq!(ctx.get_usage().await.unwrap(), usage);
+    assert_eq!(ctx.get_by_path("a.txt").await.unwrap().unwrap().read().await.unwrap(), vec![2; 1000]);
+}
+
+#[tokio::test]
+async fn replaced_files_in_a_folder_upload_share_a_transaction() {
+    use peergos_fs::{FileUpload, FolderUpload};
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let folder = |contents| FolderUpload {
+        rel_path: vec![],
+        files: (0..25).map(|i| FileUpload::from_bytes(format!("{i}.txt"), vec![contents; 1000])).collect(),
+    };
+    home.upload_subtree(vec![folder(1)]).await.unwrap();
+
+    let before = server.request_count("api/v0/transaction/start");
+    home.upload_subtree(vec![folder(2)]).await.unwrap();
+    let transactions = server.request_count("api/v0/transaction/start") - before;
+    assert!(transactions < 5, "{transactions} transactions to replace 25 files");
+    for i in 0..25 {
+        assert_eq!(ctx.get_by_path(&format!("{i}.txt")).await.unwrap().unwrap().read().await.unwrap(), vec![2; 1000]);
+    }
+}
+
+/// Sharing a file for editing leaves a copy of its hash in the folder, which must not be
+/// taken for that of what it has been replaced with since.
+#[tokio::test]
+async fn replaced_file_can_be_put_back_by_a_folder_upload() {
+    use peergos_fs::{FileUpload, FolderUpload};
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let folder = |contents| FolderUpload { rel_path: vec![], files: vec![FileUpload::from_bytes("a.txt", vec![contents; 1000])] };
+    home.upload_subtree(vec![folder(1)]).await.unwrap();
+    ctx.create_secret_link("a.txt", true, "", None, None).await.unwrap();
+
+    for contents in [2, 1] {
+        home.upload_subtree(vec![folder(contents)]).await.unwrap();
+        assert_eq!(ctx.get_by_path("a.txt").await.unwrap().unwrap().read().await.unwrap(), vec![contents; 1000]);
+    }
+}
+
+/// A secret link to a file shows what it's replaced with.
+async fn replace_linked_file(writable: bool) {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    ctx.get_home().await.unwrap().upload("a.txt", b"old").await.unwrap();
+    let link = ctx.create_secret_link("a.txt", writable, "", None, None).await.unwrap();
+
+    ctx.get_home().await.unwrap().upload("a.txt", b"new").await.unwrap();
+
+    let cap = peergos_fs::retrieve_secret_link_capability(&link, store.as_ref(), None).await.unwrap();
+    assert_eq!(peergos_fs::read_file(&cap, store.clone(), mutable.as_ref()).await.unwrap().1, b"new");
+    assert_eq!(ctx.get_by_path("a.txt").await.unwrap().unwrap().read().await.unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn replaced_file_is_shown_by_a_read_only_link() {
+    replace_linked_file(false).await;
+}
+
+/// A file with a writable link has its own writer.
+#[tokio::test]
+async fn replaced_file_is_shown_by_a_writable_link() {
+    replace_linked_file(true).await;
+}
+
+#[tokio::test]
+async fn replaced_file_gets_new_properties() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let text = b"just some text, definitely not an image".as_slice();
+    let png = include_bytes!("assets/pixel.png").as_slice();
+
+    for (contents, mime_type, has_thumbnail) in [(text, "text/plain", false), (png, "image/png", true), (text, "text/plain", false)] {
+        home.upload("a", contents).await.unwrap();
+        let file = ctx.get_by_path("a").await.unwrap().unwrap();
+        assert_eq!(file.read().await.unwrap(), contents);
+        assert_eq!(file.size(), contents.len() as u64);
+        assert_eq!(file.properties().mime_type, mime_type);
+        assert_eq!(file.properties().thumbnail.is_some(), has_thumbnail);
+    }
+}
+
+/// A file with 4 MiB chunks can need two of them for contents that would fit in one of a
+/// new file's.
+#[tokio::test]
+async fn replaced_file_is_not_read_from_the_cache() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let size = peergos_fs::DEFAULT_CHUNK_SIZE as usize + 1000;
+    let (old, new) = (vec![1u8; size], vec![2u8; size]);
+    peergos_fs::upload_file_streaming_at_chunk_size(
+        home.capability(), "a.bin", size as u64, peergos_fs::DEFAULT_CHUNK_SIZE, home.signer().cloned(), None,
+        || Ok(std::io::Cursor::new(&old)), store, mutable.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(ctx.get_by_path("a.bin").await.unwrap().unwrap().read().await.unwrap() == old);
+
+    home.upload("a.bin", &new).await.unwrap();
+    assert!(ctx.get_by_path("a.bin").await.unwrap().unwrap().read().await.unwrap() == new);
+}
+
+#[tokio::test]
+async fn overwritten_file_gets_a_new_modified_date() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let signer = home.signer().unwrap();
+    let file = home.upload("a.txt", b"old").await.unwrap();
+    let mut props = file.properties().clone();
+    props.created_epoch = 1000;
+    props.modified_epoch = 2000;
+    peergos_fs::update_file_properties(
+        home.capability(), file.capability(), Some(signer.clone()), None, props, store.clone(), mutable.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    peergos_fs::overwrite_file(file.capability(), b"new", signer, None, store.clone(), mutable.as_ref()).await.unwrap();
+
+    let (props, contents) = peergos_fs::read_file(file.capability(), store, mutable.as_ref()).await.unwrap();
+    assert_eq!(contents, b"new");
+    assert_eq!(props.created_epoch, 1000);
+    assert!(props.modified_epoch > 2000, "modified at {}", props.modified_epoch);
+}
+
+#[tokio::test]
+async fn overwritten_hidden_file_stays_hidden() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let signer = home.signer().unwrap();
+    let file = peergos_fs::upload_file_hidden(
+        home.capability(), "a.txt", b"old", None, Some(signer.clone()), None, store.clone(), mutable.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    peergos_fs::overwrite_file(&file, b"new", signer, None, store.clone(), mutable.as_ref()).await.unwrap();
+
+    let (props, contents) = peergos_fs::read_file(&file, store, mutable.as_ref()).await.unwrap();
+    assert_eq!(contents, b"new");
+    assert!(props.is_hidden);
+}
+
+/// Makes a change just after the first time a pointer is read.
+struct ChangeAfterRead {
+    mutable: Mut,
+    change: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+#[async_trait::async_trait]
+impl MutablePointers for ChangeAfterRead {
+    async fn set_pointer(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, signed: Vec<u8>) -> peergos_core::Result<bool> {
+        self.mutable.set_pointer(owner, writer, signed).await
+    }
+
+    async fn set_pointers(&self, owner: &PublicKeyHash, updates: Vec<SignedPointerUpdate>) -> peergos_core::Result<bool> {
+        self.mutable.set_pointers(owner, updates).await
+    }
+
+    async fn get_pointer(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> peergos_core::Result<Option<Vec<u8>>> {
+        let pointer = self.mutable.get_pointer(owner, writer).await?;
+        let change = self.change.lock().unwrap().take();
+        if let Some(change) = change {
+            change.await;
+        }
+        Ok(pointer)
+    }
+}
+
+/// If a file changes as it's being overwritten, what was read from it may be out of date.
+#[tokio::test]
+async fn overwritten_file_must_not_have_changed() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let signer = home.signer().unwrap().clone();
+    let file = home.upload("a.txt", b"old").await.unwrap().capability().clone();
+    let longer = vec![1u8; peergos_fs::LEGACY_CHUNK_SIZE as usize + 1000];
+    let change = {
+        let (file, longer, signer, store, mutable) = (file.clone(), longer.clone(), signer.clone(), store.clone(), mutable.clone());
+        async move { peergos_fs::overwrite_file(&file, &longer, &signer, None, store, mutable.as_ref()).await.unwrap() }
+    };
+    let changing = ChangeAfterRead { mutable: mutable.clone(), change: std::sync::Mutex::new(Some(Box::pin(change))) };
+
+    let res = peergos_fs::overwrite_file(&file, b"new", &signer, None, store.clone(), &changing).await;
+
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("concurrent modification"), "{err}");
+    assert!(peergos_fs::read_file(&file, store, mutable.as_ref()).await.unwrap().1 == longer);
+}
+
+/// If a file is renamed as another is uploaded over it, it keeps its contents.
+#[tokio::test]
+async fn replaced_file_must_not_have_been_renamed() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let (dir, signer) = (home.capability().clone(), home.signer().cloned());
+    home.upload("a.txt", b"old").await.unwrap();
+    let rename = {
+        let (dir, signer, store, mutable) = (dir.clone(), signer.clone(), store.clone(), mutable.clone());
+        async move { peergos_fs::rename_child(&dir, "a.txt", "b.txt", signer, None, store, mutable.as_ref()).await.unwrap() }
+    };
+    let renaming = ChangeAfterRead { mutable: mutable.clone(), change: std::sync::Mutex::new(Some(Box::pin(rename))) };
+
+    let res = peergos_fs::upload_file(&dir, "a.txt", b"new", None, signer, None, store, &renaming).await;
+
+    assert_eq!(ctx.get_by_path("b.txt").await.unwrap().unwrap().read().await.unwrap(), b"old");
+    let err = res.unwrap_err().to_string();
+    assert!(err.contains("concurrent modification"), "{err}");
 }
 
 /// A file written at the 4 MiB BLAKE3 chunk size, as a newer client will write them,

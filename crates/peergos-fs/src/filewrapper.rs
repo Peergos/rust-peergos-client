@@ -513,7 +513,7 @@ impl FileWrapper {
     pub async fn upload(&self, name: &str, data: &[u8]) -> Result<FileWrapper> {
         let path = join(&self.path, name);
         let prior = self.writer_root().await;
-        match &self.home_cap {
+        let file = match &self.home_cap {
             Some(home) => {
                 crate::upload_file_auto(
                     home,
@@ -527,14 +527,14 @@ impl FileWrapper {
                     self.store.clone(),
                     self.mutable.as_ref(),
                 )
-                .await?;
+                .await?
             }
             None => {
                 crate::upload_file(&self.cap, name, data, None, self.signer.clone(), self.mirror_bat.as_ref(), self.store.clone(), self.mutable.as_ref())
-                    .await?;
+                    .await?
             }
-        }
-        self.migrate_cache(prior, &[&self.cap.map_key]).await;
+        };
+        self.migrate_cache(prior, &[&self.cap.map_key, &file.map_key]).await;
         self.child(name).await?.ok_or_else(|| Error::Protocol("upload did not create the file".into()))
     }
 
@@ -547,7 +547,7 @@ impl FileWrapper {
     {
         let path = join(&self.path, name);
         let prior = self.writer_root().await;
-        match &self.home_cap {
+        let file = match &self.home_cap {
             Some(home) => {
                 crate::upload_file_streaming_auto(
                     home,
@@ -562,7 +562,7 @@ impl FileWrapper {
                     self.store.clone(),
                     self.mutable.as_ref(),
                 )
-                .await?;
+                .await?
             }
             None => {
                 crate::upload_file_streaming(
@@ -576,10 +576,10 @@ impl FileWrapper {
                     self.store.clone(),
                     self.mutable.as_ref(),
                 )
-                .await?;
+                .await?
             }
-        }
-        self.migrate_cache(prior, &[&self.cap.map_key]).await;
+        };
+        self.migrate_cache(prior, &[&self.cap.map_key, &file.map_key]).await;
         self.child(name).await?.ok_or_else(|| Error::Protocol("upload did not create the file".into()))
     }
 
