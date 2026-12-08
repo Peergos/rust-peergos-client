@@ -390,6 +390,8 @@ pub struct BufferedPointers {
     /// Bumped whenever buffered updates are committed or dropped, so a
     /// [`Checkpoint`] taken before then knows the buffer it describes is gone.
     generation: std::sync::atomic::AtomicU64,
+    /// See [`MutablePointers::rely_on`].
+    relied_on: Mutex<HashMap<PublicKeyHash, HashSet<Vec<u8>>>>,
 }
 
 /// The buffered pointer updates at a moment, to discard any made after it.
@@ -420,7 +422,13 @@ impl Drop for PausedCommits {
 
 impl BufferedPointers {
     pub fn new(target: Arc<dyn MutablePointers>) -> BufferedPointers {
-        BufferedPointers { target, updates: Mutex::new(Vec::new()), auto: None, generation: Default::default() }
+        BufferedPointers {
+            target,
+            updates: Mutex::new(Vec::new()),
+            auto: None,
+            generation: Default::default(),
+            relied_on: Default::default(),
+        }
     }
 
     /// A buffered-pointers that auto-flushes the shared block buffer once it reaches
@@ -436,6 +444,7 @@ impl BufferedPointers {
             updates: Mutex::new(Vec::new()),
             auto: Some(AutoCommit { blocks, buffer_size, safe }),
             generation: Default::default(),
+            relied_on: Default::default(),
         }
     }
 
@@ -462,6 +471,7 @@ impl BufferedPointers {
 
     pub fn clear(&self) {
         self.updates.lock().unwrap().clear();
+        self.relied_on.lock().unwrap().clear();
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -562,7 +572,9 @@ impl BufferedPointers {
         };
         // 3-way merge the writer's champ tree and re-point at the merge. By now the
         // buffered blocks (including `ours`) have been flushed to the target.
-        let merged_wd = champ_merge::merge_writer_data(owner, &w.signer, &base, &ours, &theirs, blocks.target(), tid).await?;
+        let relied_on = self.relied_on.lock().unwrap().get(&w.writer).cloned().unwrap_or_default();
+        let merged_wd =
+            champ_merge::merge_writer_data(owner, &w.signer, &base, &ours, &theirs, &relied_on, blocks.target(), tid).await?;
         let merged_root = crate::storage::put_block_signed(blocks.target().as_ref(), owner, &w.signer, merged_wd, tid).await?;
         let seq = remote.sequence.map(|s| s + 1);
         let resolved = PointerUpdate::new(remote.updated.clone(), Some(merged_root), seq);
@@ -610,6 +622,10 @@ impl MutablePointers for BufferedPointers {
             }
         }
         true
+    }
+
+    fn rely_on(&self, writer: &PublicKeyHash, map_key: &[u8]) {
+        self.relied_on.lock().unwrap().entry(writer.clone()).or_default().insert(map_key.to_vec());
     }
 
     fn pause_commits(&self) -> Option<PausedCommits> {

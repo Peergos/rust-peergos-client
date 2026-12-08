@@ -1321,6 +1321,17 @@ impl UserContext {
     /// share can be granted to it. If it moves, every existing share and link to it
     /// is re-sent to the new capability.
     async fn split_into_own_writing_space(&self, path: &str) -> Result<AbsoluteCapability> {
+        let Some(_paused) = self.mutable.pause_commits() else {
+            // not buffered yet
+            let (ctx, net) = self.buffered();
+            let writable_cap = ctx.split_and_reshare(path).await?;
+            net.commit_atomically(&self.require_user()?.identity).await?;
+            return Ok(writable_cap);
+        };
+        self.split_and_reshare(path).await
+    }
+
+    async fn split_and_reshare(&self, path: &str) -> Result<AbsoluteCapability> {
         let (parent_path, name) = match path.rsplit_once('/') {
             Some((p, n)) => (p, n),
             None => ("", path),

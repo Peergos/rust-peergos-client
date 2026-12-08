@@ -191,6 +191,10 @@ pub trait MutablePointers: Send + Sync {
         false
     }
 
+    /// If updates are buffered, don't merge a writer's with someone else's if theirs change
+    /// what's at `map_key`, as though ours did too.
+    fn rely_on(&self, _writer: &PublicKeyHash, _map_key: &[u8]) {}
+
     /// Sign and submit a [`PointerUpdate`] as the given writer.
     async fn set_pointer_update(
         &self,

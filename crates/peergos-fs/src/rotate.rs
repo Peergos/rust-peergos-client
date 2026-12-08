@@ -89,28 +89,9 @@ impl<'a> Rotation<'a> {
         fetch_chunk_node(champ, cap, &cap.map_key, &cap.bat, self.store.as_ref()).await
     }
 
-    /// A new writer owned by `parent` (`initAndAuthoriseSigner`). This is never buffered: a
-    /// large commit is sent in several calls, and the server only takes the early ones from
-    /// writers it already knows. The writer starts out empty, so if the rotation then fails,
-    /// nothing has been lost.
-    pub(crate) async fn new_writer(&mut self, parent: &SigningPrivateKeyAndPublicHash) -> Result<SigningPrivateKeyAndPublicHash> {
-        let unbuffered = self.store.unbuffered().zip(self.mutable.unbuffered());
-        let (store, mutable) = match &unbuffered {
-            Some((store, mutable)) => (store, mutable.as_ref()),
-            None => (self.store, self.mutable),
-        };
-        let pair = SigningKeyPair::random_writer()?;
-        let hash = put_signing_key(store.as_ref(), &self.owner, parent, &pair.public, &self.tid).await?;
-        let signer = SigningPrivateKeyAndPublicHash::new(hash, pair.secret);
-        writing_space::init_writer(&self.owner, parent, &signer, store, mutable, &self.tid).await?;
-        if unbuffered.is_some() {
-            let parent_hash = &parent.public_key_hash;
-            let committed = mutable.get_pointer_target(&self.owner, parent_hash, store.as_ref()).await?;
-            if self.mutable.rebase(&self.owner, parent_hash, &committed) {
-                writing_space::add_owned_writer(&self.owner, parent, &signer, self.store, self.mutable, &self.tid).await?;
-            }
-        }
-        Ok(signer)
+    /// See [`writing_space::new_writer`].
+    async fn new_writer(&self, parent: &SigningPrivateKeyAndPublicHash) -> Result<SigningPrivateKeyAndPublicHash> {
+        writing_space::new_writer(&self.owner, parent, self.store, self.mutable, &self.tid).await
     }
 
     /// Rotate the file or directory at `us`, which hangs off `new_parent` through
@@ -208,6 +189,9 @@ impl<'a> Rotation<'a> {
                 if let Some(next) = self.fetch(&next_us.cap).await?.filter(|n| n.is_directory() == is_dir) {
                     self.rotate_chunk(false, next, &next_us, &new_next, new_parent, child_cap_to_us.clone(), stream_secret.clone(), None, rotate_signers)
                         .await?;
+                } else if is_dir {
+                    // someone else could add it, without changing any of those we know of
+                    self.mutable.rely_on(&next_us.cap.writer, &next_us.cap.map_key);
                 }
             }
 
@@ -434,6 +418,7 @@ pub(crate) async fn rotate_child(
     mutable: &dyn MutablePointers,
 ) -> Result<(AbsoluteCapability, HashMap<PublicKeyHash, PublicKeyHash>)> {
     let owner = &parent_cap.owner;
+    let mutable = &Snapshot::new(mutable);
     let in_parent = list_directory(parent_cap, store.clone(), mutable)
         .await?
         .into_iter()
@@ -647,4 +632,42 @@ pub(crate) async fn replace_child_link(
     let (map_key, node, champ_value, children) = &chunks[i];
     recommit_dir_chunk(&mut ctx, dir_cap, store, map_key, node, champ_value, children.clone()).await?;
     commit_dir_write(&ctx, dir_cap, store, mutable).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peergos_mock_server::MockServer;
+
+    /// Java adds a file to a full directory by adding a chunk, without changing the others.
+    #[tokio::test]
+    async fn rotation_conflicts_with_a_chunk_added_by_java() {
+        let server = MockServer::new();
+        let (poster, store, mutable) = server.connect();
+        let ctx = UserContext::sign_up("alice", "apw", None, poster, store.clone(), mutable.clone()).await.unwrap();
+        let home = ctx.get_home().await.unwrap();
+        // too big to be inlined, so the rotation is small enough to be merged
+        let files = (0..500).map(|i| FileUpload::from_bytes(format!("{i}.txt"), vec![0; 10_000])).collect();
+        home.upload_subtree(vec![FolderUpload { rel_path: vec!["docs".to_string()], files }]).await.unwrap();
+        let docs = home.child("docs").await.unwrap().unwrap();
+        let (docs_cap, signer) = (docs.capability(), home.signer().cloned());
+
+        let net = BufferedNetwork::with_defaults(store.clone(), mutable.clone());
+        let buffered: Arc<dyn ContentAddressedStorage> = net.storage();
+        rotate_child(home.capability(), "docs", signer.clone(), false, None, &buffered, net.pointers().as_ref()).await.unwrap();
+
+        // add a file, then put the first chunk back as it was
+        let before = begin_dir_write(docs_cap, signer.clone(), None, &store, mutable.as_ref()).await.unwrap();
+        docs.upload("new.txt", b"more").await.unwrap();
+        let mut after = begin_dir_write(docs_cap, signer, None, &store, mutable.as_ref()).await.unwrap();
+        after
+            .champ
+            .put(&after.signer, &docs_cap.map_key, &Some(after.dir_link.clone()), Some(before.dir_link), &after.tid)
+            .await
+            .unwrap();
+        commit_dir_write(&after, docs_cap, &store, mutable.as_ref()).await.unwrap();
+
+        assert!(net.commit_atomically(&docs_cap.owner).await.is_err(), "the new file was lost");
+        assert!(docs.child("new.txt").await.unwrap().is_some());
+    }
 }

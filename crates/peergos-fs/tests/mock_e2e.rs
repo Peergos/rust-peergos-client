@@ -5176,6 +5176,238 @@ async fn link_deletion_with_a_failed_read() {
     panic!("it never stopped reading");
 }
 
+/// A connection that can be paused just before it uses a pointer, which is the only time
+/// that what another device has saved makes a difference.
+struct PausingPoster {
+    inner: Poster,
+    uses_left: AtomicI64,
+    paused: tokio::sync::Notify,
+    resumed: tokio::sync::Notify,
+}
+
+impl PausingPoster {
+    fn connect(server: &MockServer) -> (Arc<PausingPoster>, Poster, Store, Mut) {
+        let connection = Arc::new(PausingPoster {
+            inner: server.poster(),
+            uses_left: AtomicI64::new(0),
+            paused: tokio::sync::Notify::new(),
+            resumed: tokio::sync::Notify::new(),
+        });
+        let poster: Poster = connection.clone();
+        let store: Store = Arc::new(peergos_core::HttpStorage::new(poster.clone(), true));
+        let mutable: Mut = Arc::new(peergos_core::mutable::HttpMutablePointers::new(poster.clone()));
+        (connection, poster, store, mutable)
+    }
+
+    /// Pause before the `nth` use of a pointer from now.
+    fn pause_at(&self, nth: i64) {
+        self.uses_left.store(nth, Ordering::SeqCst);
+    }
+
+    async fn pause_before(&self, url: &str) {
+        let uses_pointer = ["mutable/getPointer", "mutable/setPointer", "bulk/commit"].iter().any(|call| url.contains(call));
+        if uses_pointer && self.uses_left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.paused.notify_one();
+            self.resumed.notified().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpPoster for PausingPoster {
+    async fn get(&self, url: &str) -> peergos_core::Result<Vec<u8>> {
+        self.pause_before(url).await;
+        self.inner.get(url).await
+    }
+    async fn post(&self, url: &str, payload: Vec<u8>, unzip: bool, timeout_ms: i32) -> peergos_core::Result<Vec<u8>> {
+        self.pause_before(url).await;
+        self.inner.post(url, payload, unzip, timeout_ms).await
+    }
+    async fn put(&self, url: &str, body: Vec<u8>, headers: Vec<(String, String)>) -> peergos_core::Result<Vec<u8>> {
+        self.inner.put(url, body, headers).await
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Move { target_writer: bool, keep_access: bool },
+    GrantWrite,
+    Revoke(peergos_fs::Access),
+}
+
+/// Change a folder, having another device add a file to it at each point in turn. If that
+/// makes the change fail, it's tried again. Either way, the file mustn't be lost.
+async fn add_file_during(change: Change) {
+    use peergos_fs::Access;
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = PausingPoster::connect(&server);
+    sign_up("alice", "apw", &poster, &store, &mutable).await;
+    sign_up("bob", "bpw", &poster, &store, &mutable).await;
+    befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+    let ctx = login("alice", "apw", &poster, &store, &mutable).await;
+    let other_device = {
+        let (poster, store, mutable) = server.connect();
+        login("alice", "apw", &poster, &store, &mutable).await
+    };
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("target").await.unwrap();
+    if let Change::Move { target_writer: true, .. } = change {
+        peergos_fs::move_dir_to_own_writer(home.capability(), "target", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+            .await
+            .unwrap();
+    }
+    let target = ctx.get_by_path("target").await.unwrap().unwrap();
+    let bob = ["bob".to_string()];
+
+    for nth in 1..1000 {
+        let name = format!("docs-{nth}");
+        let docs = home.mkdir(&name).await.unwrap();
+        docs.upload("a.txt", b"data").await.unwrap();
+        match change {
+            Change::Revoke(Access::Read) => {
+                peergos_fs::share_read_access(ctx.user().unwrap(), &name, docs.capability(), "bob", store.clone(), mutable.as_ref())
+                    .await
+                    .unwrap()
+            }
+            Change::Revoke(Access::Write) => ctx.share_write_access(&name, "bob").await.unwrap(),
+            Change::Move { .. } | Change::GrantWrite => {}
+        }
+        let old_cap = ctx.get_by_path(&name).await.unwrap().unwrap().capability().clone();
+        let make_change = || async {
+            match change {
+                Change::Move { keep_access, .. } => home.move_child(&name, &target, keep_access).await.map(drop),
+                Change::GrantWrite => ctx.share_write_access(&name, "bob").await,
+                Change::Revoke(Access::Read) => ctx.unshare_read_access(&name, &bob).await,
+                Change::Revoke(Access::Write) => ctx.unshare_write_access(&name, &bob).await,
+            }
+        };
+        let find_docs = || async {
+            match other_device.get_by_path(&format!("target/{name}")).await.unwrap() {
+                Some(docs) => docs,
+                None => other_device.get_by_path(&name).await.unwrap().expect("the folder was lost"),
+            }
+        };
+
+        connection.pause_at(nth);
+        let changing = make_change();
+        tokio::pin!(changing);
+        tokio::select! {
+            result = &mut changing => return result.unwrap(),
+            _ = connection.paused.notified() => {}
+        }
+        find_docs().await.upload("b.txt", b"more").await.unwrap();
+        connection.resumed.notify_one();
+        let case = format!("added before pointer use {nth}");
+        if changing.await.is_err() {
+            make_change().await.unwrap_or_else(|e| panic!("{case}: trying again failed: {e}"));
+        }
+
+        let docs = find_docs().await;
+        for (file, contents) in [("a.txt", b"data"), ("b.txt", b"more")] {
+            let found = docs.child(file).await.unwrap().unwrap_or_else(|| panic!("{case}: {file} was lost"));
+            assert_eq!(found.read().await.unwrap(), contents, "{case}");
+        }
+        match change {
+            Change::Move { .. } => {
+                let old = other_device.get_by_path(&name).await.unwrap();
+                assert!(old.is_none(), "{case}: it wasn't moved");
+            }
+            Change::GrantWrite => {
+                assert_ne!(docs.capability().writer, old_cap.writer, "{case}: it's still in the same writing space");
+                let shared_with = peergos_fs::get_shared_with(ctx.user().unwrap(), &name, Access::Write, store.clone(), mutable.as_ref())
+                    .await
+                    .unwrap();
+                assert_eq!(shared_with, bob, "{case}: access wasn't granted");
+            }
+            Change::Revoke(_) => {
+                let read = peergos_fs::retrieve_file_metadata(&old_cap, store.clone(), mutable.as_ref()).await;
+                assert!(read.is_err(), "{case}: access wasn't revoked");
+            }
+        }
+    }
+    panic!("it never finished");
+}
+
+#[tokio::test]
+async fn file_added_during_move() {
+    add_file_during(Change::Move { target_writer: false, keep_access: true }).await;
+}
+
+#[tokio::test]
+async fn file_added_during_move_across_writing_spaces() {
+    add_file_during(Change::Move { target_writer: true, keep_access: true }).await;
+}
+
+#[tokio::test]
+async fn file_added_during_move_rotating_keys() {
+    add_file_during(Change::Move { target_writer: false, keep_access: false }).await;
+}
+
+#[tokio::test]
+async fn file_added_while_granting_write_access() {
+    add_file_during(Change::GrantWrite).await;
+}
+
+#[tokio::test]
+async fn file_added_while_revoking_read_access() {
+    add_file_during(Change::Revoke(peergos_fs::Access::Read)).await;
+}
+
+#[tokio::test]
+async fn file_added_while_revoking_write_access() {
+    add_file_during(Change::Revoke(peergos_fs::Access::Write)).await;
+}
+
+/// A folder called `docs` that's full, so adding a file to it adds a chunk to the folder,
+/// rather than changing one. The files are too big to be inlined in their metadata, so it's
+/// small enough to rotate in one call. If it took several, they wouldn't be merged.
+async fn full_docs(home: &peergos_fs::FileWrapper) -> peergos_fs::FileWrapper {
+    use peergos_fs::{FileUpload, FolderUpload};
+    let files = (0..500).map(|i| FileUpload::from_bytes(format!("{i}.txt"), vec![0; 10_000])).collect();
+    home.upload_subtree(vec![FolderUpload { rel_path: vec!["docs".to_string()], files }]).await.unwrap();
+    home.child("docs").await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn file_added_to_full_folder_during_move_rotating_keys() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let target = home.mkdir("target").await.unwrap();
+    let docs = full_docs(&home).await;
+
+    let net = peergos_core::BufferedNetwork::with_defaults(store, mutable);
+    let signer = home.signer().cloned();
+    peergos_fs::move_to(home.capability(), "docs", target.capability(), false, signer, None, net.storage(), net.pointers().as_ref())
+        .await
+        .unwrap();
+    docs.upload("new.txt", b"more").await.unwrap();
+
+    assert!(net.commit_atomically(&docs.capability().owner).await.is_err(), "the new file was lost");
+    assert_eq!(ctx.get_by_path("docs/new.txt").await.unwrap().unwrap().read().await.unwrap(), b"more");
+}
+
+/// The same, but the move is committed first.
+#[tokio::test]
+async fn file_added_to_full_folder_after_move_rotating_keys() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    let target = home.mkdir("target").await.unwrap();
+    let docs = full_docs(&home).await;
+
+    let net = peergos_core::BufferedNetwork::with_defaults(store, mutable);
+    let signer = home.signer().cloned();
+    peergos_fs::upload_file(docs.capability(), "new.txt", b"more", None, signer, None, net.storage(), net.pointers().as_ref())
+        .await
+        .unwrap();
+    home.move_child("docs", &target, false).await.unwrap();
+
+    assert!(net.commit(&docs.capability().owner).await.is_err(), "the new file was lost");
+}
+
 /// Deleting a writable link rotates the keys of what it gave access to, which must not be
 /// committed part way, even if it fills the buffer.
 #[tokio::test]

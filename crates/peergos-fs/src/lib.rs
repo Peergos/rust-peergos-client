@@ -26,6 +26,7 @@ pub mod publish;
 pub mod retrieve;
 mod rotate;
 pub mod signup;
+mod snapshot;
 pub mod social;
 pub mod thumbnail;
 pub mod transaction;
@@ -101,6 +102,7 @@ use std::pin::Pin;
 use peergos_crypto::random_bytes;
 use peergos_multiformats::Cid;
 use retrieve::MIN_FRAGMENT_SIZE;
+use snapshot::Snapshot;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1176,7 +1178,10 @@ async fn finish_dir_write_multi(
             chunk.children.push(link);
             chunk.modified = true;
         } else {
-            let last = dir_chunks.last().unwrap();
+            let last = dir_chunks.last_mut().unwrap();
+            // Write the last chunk again too, so this conflicts with someone else moving or
+            // rotating the directory. Merged with that, it would leave the new chunk behind.
+            last.modified = true;
             let new_map_key = last.next_map_key.clone();
             let new_bat = last.next_bat.clone();
             // This new chunk gets its own fresh next-chunk location for future growth.
@@ -3028,6 +3033,7 @@ pub async fn move_to_as(
     if !target_dir_cap.is_writable() || !source_parent_cap.is_writable() {
         return Err(Error::Protocol("move requires write access to both directories".into()));
     }
+    let mutable = &Snapshot::new(mutable);
     let (target_node, target_props) = retrieve_file_metadata(target_dir_cap, store.clone(), mutable).await?;
     if !target_props.is_directory {
         return Err(Error::Protocol("move target must be a directory".into()));
