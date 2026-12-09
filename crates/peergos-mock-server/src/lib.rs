@@ -45,6 +45,10 @@ pub struct MockServer {
     /// for an older server can be tested.
     bulk_endpoints: Arc<AtomicBool>,
     auth_keys: Arc<AtomicBool>,
+    /// Registered auth keys: (owner, key id) → (secret, expiry millis).
+    registered_keys: Arc<Mutex<HashMap<(String, Vec<u8>), (Vec<u8>, i64)>>>,
+    auth_key_registrations: Arc<std::sync::atomic::AtomicUsize>,
+    key_authed: Arc<std::sync::atomic::AtomicUsize>,
     /// The path of every request, in order.
     requests: Arc<Mutex<Vec<String>>>,
     /// How many `bulk/commit` calls carried no pointer update: the early parts of a
@@ -80,6 +84,9 @@ impl MockServer {
             server_id: build_cid(vec![7u8; 32], false).expect("server id"),
             bulk_endpoints: Arc::new(AtomicBool::new(true)),
             auth_keys: Arc::new(AtomicBool::new(true)),
+            registered_keys: Arc::new(Mutex::new(HashMap::new())),
+            auth_key_registrations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            key_authed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             requests: Arc::new(Mutex::new(Vec::new())),
             blocks_only_commits: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -95,6 +102,66 @@ impl MockServer {
     /// identity's signatures does.
     pub fn set_auth_keys(&self, enabled: bool) {
         self.auth_keys.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Forget every registered auth key, as a server that dropped them does.
+    pub fn drop_auth_keys(&self) {
+        self.registered_keys.lock().unwrap().clear();
+    }
+
+    /// How many auth keys have been registered.
+    pub fn auth_key_registrations(&self) -> usize {
+        self.auth_key_registrations.load(Ordering::SeqCst)
+    }
+
+    /// How many requests were authorised by an auth key rather than an identity.
+    pub fn key_authed(&self) -> usize {
+        self.key_authed.load(Ordering::SeqCst)
+    }
+
+    /// `TimeLimitedAuth`: an auth key's auth is checked against the key; an
+    /// identity's signature is accepted unchecked, as elsewhere in the mock.
+    fn check_auth(&self, owner: &PublicKeyHash, path: &str, q: &Query, body: &[u8]) -> Result<()> {
+        let auth = match q.get("auth") {
+            Some(h) => peergos_multiformats::bases::base16_decode(h).map_err(|e| Error::Http(format!("status 400: {e}")))?,
+            None => body.to_vec(),
+        };
+        let Some(req) = peergos_core::auth_key::RequestAuth::parse(&auth) else {
+            return Ok(());
+        };
+        let key = self.registered_keys.lock().unwrap().get(&(owner.to_string(), req.key_id.clone())).cloned();
+        let (secret, expiry) = key.ok_or_else(|| Error::Http(format!("status 400: {}", peergos_core::auth_key::UNKNOWN)))?;
+        if expiry <= now_millis() {
+            return Err(Error::Http(format!("status 400: {}", peergos_core::auth_key::UNKNOWN)));
+        }
+        let expected = peergos_core::auth_key::compute_signature(&req.key_id, &secret, owner, path, &[], req.millis)?;
+        if expected != req.signature {
+            return Err(Error::Http("status 400: Invalid auth key signature".into()));
+        }
+        self.key_authed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn register_auth_key(&self, q: &Query, body: &[u8]) -> Result<Vec<u8>> {
+        let username = q.get("username").unwrap_or_default();
+        let identity = self
+            .accounts
+            .lock()
+            .unwrap()
+            .get(username)
+            .map(|a| a.identity.clone())
+            .ok_or_else(|| Error::Http("status 404: no such user".into()))?;
+        let key = PublicSigningKey::from_cbor(&CborObject::from_bytes(identity.target.get_hash())?)?;
+        let reg = key
+            .unsign_message(body, peergos_core::SigningDomain::AuthKey)
+            .map_err(|_| Error::Http("status 400: Invalid auth key registration".into()))?;
+        let reg = peergos_core::auth_key::Registration::from_cbor(&CborObject::from_bytes(&reg)?)?;
+        if reg.owner != identity || reg.server != self.server_id.to_bytes() {
+            return Err(Error::Http("status 400: Invalid auth key registration".into()));
+        }
+        self.registered_keys.lock().unwrap().insert((identity.to_string(), reg.id), (reg.secret, reg.expiry_millis));
+        self.auth_key_registrations.fetch_add(1, Ordering::SeqCst);
+        Ok(CborObject::Boolean(true).to_bytes())
     }
 
     /// How many requests have been made to `path` (e.g. `api/v0/bulk/commit`).
@@ -156,7 +223,7 @@ impl MockServer {
         }
         // Space usage (peergos/v0/storage/…).
         if let Some(rest) = path.strip_prefix("peergos/v0/storage/") {
-            return self.handle_usage(rest, &query).await;
+            return self.handle_usage(rest, &query, body).await;
         }
         // Social follow requests (peergos/v0/social/…).
         if let Some(rest) = path.strip_prefix("peergos/v0/social/") {
@@ -179,6 +246,7 @@ impl MockServer {
             }
             "getFollowRequests" => {
                 // Response: [4-byte BE length][cbor list of blobs].
+                self.check_auth(&q.pkh("owner")?, "peergos/v0/social/getFollowRequests", q, &body)?;
                 let owner = pkh_key(&q.pkh("owner")?);
                 let map = self.follow_requests.lock().unwrap();
                 // Each stored blob is a serialized blind-request cbor object.
@@ -206,10 +274,14 @@ impl MockServer {
         }
     }
 
-    fn handle_bats(&self, rest: &str, q: &Query, _body: Vec<u8>) -> Result<Vec<u8>> {
+    fn handle_bats(&self, rest: &str, q: &Query, body: Vec<u8>) -> Result<Vec<u8>> {
         match rest {
             "getUserBats" => {
                 let username = q.get("username").unwrap_or_default();
+                let identity = self.accounts.lock().unwrap().get(username).map(|a| a.identity.clone());
+                if let Some(identity) = identity {
+                    self.check_auth(&identity, "peergos/v0/bats/getUserBats", q, &body)?;
+                }
                 let bats = self
                     .accounts
                     .lock()
@@ -224,12 +296,16 @@ impl MockServer {
         }
     }
 
-    async fn handle_usage(&self, rest: &str, q: &Query) -> Result<Vec<u8>> {
+    async fn handle_usage(&self, rest: &str, q: &Query, body: Vec<u8>) -> Result<Vec<u8>> {
         match rest {
             // A generous fixed quota.
-            "quota" => Ok(CborObject::Long(10 * 1024 * 1024 * 1024).to_bytes()),
+            "quota" => {
+                self.check_auth(&q.pkh("owner")?, "peergos/v0/storage/quota", q, &body)?;
+                Ok(CborObject::Long(10 * 1024 * 1024 * 1024).to_bytes())
+            }
             "usage" => {
                 let owner = q.pkh("owner")?;
+                self.check_auth(&owner, "peergos/v0/storage/usage", q, &body)?;
                 let bytes = self.reachable_usage(&owner).await? as i64;
                 Ok(CborObject::Long(bytes).to_bytes())
             }
@@ -399,7 +475,7 @@ impl MockServer {
                 }
             }
             // as a home server new enough to take body-carried signatures
-            "registerAuthKey" if self.auth_keys.load(Ordering::SeqCst) => Ok(CborObject::Boolean(true).to_bytes()),
+            "registerAuthKey" if self.auth_keys.load(Ordering::SeqCst) => self.register_auth_key(q, &body),
             other => Err(Error::Http(format!("status 404: mock login has no route for {other}"))),
         }
     }
@@ -1086,4 +1162,8 @@ mod tests {
         let raw2 = mp.get_pointer(&owner, &writer.public_key_hash).await.unwrap().unwrap();
         assert_eq!(parse_pointer_update(&writer.public_key_hash, &raw2).unwrap().updated, Some(t2));
     }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

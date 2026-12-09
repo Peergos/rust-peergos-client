@@ -309,6 +309,11 @@ pub fn current_datetime() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    datetime_from_epoch_secs(secs)
+}
+
+/// UTC time as `YYYYMMDDThhmmssZ`.
+pub fn datetime_from_epoch_secs(secs: i64) -> String {
     let (y, mo, d, h, mi, s) = civil_from_epoch_secs(secs);
     format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
 }

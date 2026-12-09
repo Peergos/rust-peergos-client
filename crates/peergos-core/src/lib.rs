@@ -7,6 +7,7 @@
 //! and proxying are later increments (see plan.md Phase 2).
 
 pub mod auth;
+pub mod auth_key;
 pub mod boxing;
 pub mod bulk;
 pub mod buffered;

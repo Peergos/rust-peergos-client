@@ -4751,3 +4751,35 @@ async fn shared_with_records_follow_renames_and_moves() {
     assert!(state("w/papers").await.read_shares().get("a.txt").is_none());
     assert!(state("").await.read_shares().get("a.txt").is_none());
 }
+
+#[tokio::test]
+async fn auth_keys_authorise_reads() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let ctx = login("alice", "apw", &poster, &store, &mutable).await;
+
+    let registered = server.auth_key_registrations();
+    let keyed = server.key_authed();
+    assert!(registered > 0, "login registers a key for the mirror bat");
+    ctx.get_quota().await.unwrap();
+    ctx.get_usage().await.unwrap();
+    assert_eq!(server.auth_key_registrations(), registered, "the session reuses its key");
+    assert_eq!(server.key_authed(), keyed + 2);
+
+    // a key that worked, and the server dropped, is replaced after the identity gets the request through
+    server.drop_auth_keys();
+    ctx.get_quota().await.unwrap();
+    assert_eq!(server.auth_key_registrations(), registered);
+    ctx.get_quota().await.unwrap();
+    assert_eq!(server.auth_key_registrations(), registered + 1);
+    assert_eq!(server.key_authed(), keyed + 3);
+
+    // a server without auth keys gets identity signatures
+    server.set_auth_keys(false);
+    let ctx = login("alice", "apw", &poster, &store, &mutable).await;
+    let keyed = server.key_authed();
+    ctx.get_quota().await.unwrap();
+    ctx.get_usage().await.unwrap();
+    assert_eq!(server.key_authed(), keyed);
+}

@@ -8,17 +8,10 @@ use peergos_core::storage::url_encode;
 use peergos_core::HttpPoster;
 use peergos_multiformats::Cid;
 use crate::signed_request::{send, sign_request};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const ADMIN_URL: &str = "peergos/v0/admin/";
 
-fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
 
-fn signed_now(secret: &peergos_core::keys::SecretSigningKey) -> Result<Vec<u8>> {
-    secret.sign_message(&CborObject::Long(now_millis()).to_bytes(), peergos_core::SigningDomain::TimeLimited)
-}
 
 fn signed_request(secret: &peergos_core::keys::SecretSigningKey, endpoint: &str, params: &[(&str, &str)]) -> Result<Vec<u8>> {
     sign_request(secret, &format!("{ADMIN_URL}{endpoint}"), params)
@@ -131,13 +124,18 @@ pub async fn get_pending_space_requests(
     instance: &Cid,
     poster: &dyn HttpPoster,
 ) -> Result<Vec<LabelledSignedSpaceRequest>> {
-    let auth = signed_now(&admin.signer.secret)?;
     let url = format!(
         "{ADMIN_URL}pending?admin={}&instance={}",
         url_encode(&admin.identity.to_string()),
         url_encode(&instance.to_string()),
     );
-    let res = send(poster, &url, "auth", &auth).await?;
+    let res = admin
+        .authoriser
+        .with_signed_time(poster, &format!("{ADMIN_URL}pending"), |auth| {
+            let url = &url;
+            async move { send(poster, url, "auth", &auth).await }
+        })
+        .await?;
     let cbor = CborObject::from_bytes(&res)?;
     let list = cbor
         .as_list()
@@ -169,9 +167,15 @@ pub async fn approve_space_request(
 /// Whether the signed-in user is an admin on this server (`isadmin`). Only its
 /// owner may ask, so who the admins are stays hidden.
 pub async fn is_admin(user: &LoggedInUser, poster: &dyn HttpPoster) -> Result<bool> {
-    let auth = signed_request(&user.signer.secret, "isadmin", &[])?;
     let url = format!("{ADMIN_URL}isadmin?admin={}", url_encode(&user.identity.to_string()));
-    parse_bool(&send(poster, &url, "auth", &auth).await?)
+    let res = user
+        .authoriser
+        .with_signed_request(poster, &format!("{ADMIN_URL}isadmin"), |auth| {
+            let url = &url;
+            async move { send(poster, url, "auth", &auth).await }
+        })
+        .await?;
+    parse_bool(&res)
 }
 
 /// Create `count` single use signup tokens (`tokens`): each lets one new user sign
@@ -193,9 +197,15 @@ pub async fn create_signup_tokens(
 
 /// The signup tokens nobody has used yet (`listtokens`).
 pub async fn list_signup_tokens(admin: &LoggedInUser, poster: &dyn HttpPoster) -> Result<Vec<String>> {
-    let auth = signed_request(&admin.signer.secret, "listtokens", &[])?;
     let url = format!("{ADMIN_URL}listtokens?admin={}", url_encode(&admin.identity.to_string()));
-    parse_strings(&send(poster, &url, "auth", &auth).await?)
+    let res = admin
+        .authoriser
+        .with_signed_request(poster, &format!("{ADMIN_URL}listtokens"), |auth| {
+            let url = &url;
+            async move { send(poster, url, "auth", &auth).await }
+        })
+        .await?;
+    parse_strings(&res)
 }
 
 /// Withdraw a signup token nobody has used yet (`revoketoken`). Returns whether

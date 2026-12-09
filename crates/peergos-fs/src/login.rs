@@ -84,6 +84,8 @@ pub struct LoggedInUser {
     /// Our home entry point as stored, when it is a link to where our home has
     /// moved: `entries` names the home itself.
     pub stored_home: Option<AbsoluteCapability>,
+    /// Authorises our time-limited reads with a session auth key.
+    pub authoriser: Arc<crate::auth_key::RequestAuthoriser>,
 }
 
 impl LoggedInUser {
@@ -113,10 +115,13 @@ impl LoggedInUser {
 
     pub fn from_cbor(cbor: &CborObject) -> Result<LoggedInUser> {
         let get = |k: &str| cbor.get(k).ok_or_else(|| Error::Cbor(format!("LoggedInUser missing '{k}'")));
+        let username = get("u")?.as_string().ok_or_else(|| Error::Cbor("LoggedInUser 'u' not a string".into()))?.to_string();
+        let signer = SigningPrivateKeyAndPublicHash::from_cbor(get("s")?)?;
         Ok(LoggedInUser {
-            username: get("u")?.as_string().ok_or_else(|| Error::Cbor("LoggedInUser 'u' not a string".into()))?.to_string(),
+            authoriser: Arc::new(crate::auth_key::RequestAuthoriser::new(&username, signer.clone())),
+            username,
             identity: PublicKeyHash::from_cbor(get("i")?)?,
-            signer: SigningPrivateKeyAndPublicHash::from_cbor(get("s")?)?,
+            signer,
             root_key: SymmetricKey::from_cbor(get("r")?)?,
             boxer: cbor.get("b").map(peergos_core::boxing::BoxingKeyPair::from_cbor).transpose()?,
             entries: get("e")?
@@ -392,13 +397,18 @@ const USER_STATIC_DATA_PADDING: usize = 4096;
 /// writes is tagged with this BAT's id so the server can mirror it.
 pub async fn fetch_mirror_bat(
     username: &str,
-    identity: &SigningPrivateKeyAndPublicHash,
+    authoriser: &crate::auth_key::RequestAuthoriser,
     poster: &dyn HttpPoster,
 ) -> Result<Option<peergos_core::auth::BatWithId>> {
     let path = "peergos/v0/bats/getUserBats";
-    let auth = crate::signed_request::sign_request(&identity.secret, path, &[])?;
     let url = format!("{path}?username={}", peergos_core::storage::url_encode(username));
-    match CborObject::from_bytes(&crate::signed_request::send(poster, &url, "auth", &auth).await?)? {
+    let res = authoriser
+        .with_signed_request(poster, path, |auth| {
+            let url = &url;
+            async move { crate::signed_request::send(poster, url, "auth", &auth).await }
+        })
+        .await?;
+    match CborObject::from_bytes(&res)? {
         CborObject::List(items) => items.last().map(peergos_core::auth::BatWithId::from_cbor).transpose(),
         _ => Ok(None),
     }
@@ -604,7 +614,9 @@ pub async fn login(
 
     // The mirror BAT (used to tag every block this user writes). Best-effort:
     // legacy/BAT-less accounts simply get None.
-    let mirror_bat = fetch_mirror_bat(username, &signer, poster).await.ok().flatten();
+    // registered first, so the mirror bat costs no identity signature, which for an SLH-DSA identity is slow
+    let authoriser = Arc::new(crate::auth_key::RequestAuthoriser::new(username, signer.clone()));
+    let mirror_bat = fetch_mirror_bat(username, &authoriser, poster).await.ok().flatten();
 
     Ok(LoggedInUser {
         username: username.to_string(),
@@ -615,6 +627,7 @@ pub async fn login(
         entries,
         mirror_bat,
         stored_home,
+        authoriser,
     })
 }
 

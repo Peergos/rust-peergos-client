@@ -20,7 +20,6 @@ use peergos_core::storage::ContentAddressedStorage;
 use peergos_core::symmetric::SymmetricKey;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const SOCIAL_URL: &str = "peergos/v0/social/";
 const FOLLOW_REQUEST_PADDING: usize = 512;
@@ -111,9 +110,6 @@ async fn sharing_folder(
         .ok_or_else(|| Error::Protocol("no shared folder".into()))
 }
 
-fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
-}
 
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -308,10 +304,14 @@ async fn fetch_follow_requests(
         .as_ref()
         .ok_or_else(|| Error::Protocol("account has no boxing key (legacy?)".into()))?;
 
-    // Authenticate with a signed timestamp.
-    let signed_time = user.signer.secret.sign_message(&CborObject::Long(now_millis()).to_bytes(), peergos_core::SigningDomain::TimeLimited)?;
     let url = format!("{SOCIAL_URL}getFollowRequests?owner={}", url_encode(&user.identity.to_string()));
-    let res = crate::signed_request::send(poster, &url, "auth", &signed_time).await?;
+    let res = user
+        .authoriser
+        .with_signed_time(poster, &format!("{SOCIAL_URL}getFollowRequests"), |auth| {
+            let url = &url;
+            async move { crate::signed_request::send(poster, url, "auth", &auth).await }
+        })
+        .await?;
     // Response is a length-prefixed byte array wrapping a cbor list.
     if res.len() < 4 {
         return Ok((Vec::new(), Vec::new()));

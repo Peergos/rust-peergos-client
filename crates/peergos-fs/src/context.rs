@@ -18,7 +18,6 @@ use crate::signup::signup;
 use peergos_cbor::{CborObject, Cborable};
 use peergos_core::error::{Error, Result};
 use peergos_core::auth::{BatId, BatWithId};
-use peergos_core::keys::SecretSigningKey;
 use peergos_core::mutable::MutablePointers;
 use peergos_core::storage::{url_encode, ContentAddressedStorage};
 use peergos_core::HttpPoster;
@@ -79,12 +78,6 @@ impl SecretLinkSummary {
 }
 
 
-/// `TimeLimitedClient.signNow`: sign `CborLong(now_millis)` with the identity key —
-/// the auth token the space-usage endpoints expect.
-fn signed_now(secret: &SecretSigningKey) -> Result<Vec<u8>> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-    secret.sign_message(&CborObject::Long(now).to_bytes(), peergos_core::SigningDomain::TimeLimited)
-}
 
 fn parse_cbor_long(res: &[u8]) -> Result<i64> {
     CborObject::from_bytes(res)?
@@ -231,7 +224,7 @@ impl UserContext {
         // rotation to one comes first and our new writers name it. A started move is
         // finished regardless.
         if user.home().is_some_and(|h| h.writer.is_ed25519())
-            && crate::auth_key::home_accepts_auth_keys(&user, poster.as_ref()).await
+            && user.authoriser.home_accepts_auth_keys(poster.as_ref()).await
         {
             log::info!("{UPGRADING_MESSAGE}");
             let ctx = Self::for_user(user.clone(), poster, store, mutable);
@@ -319,7 +312,7 @@ impl UserContext {
         let user = self.require_user()?;
         let home = user.home().ok_or_else(|| Error::Protocol("no home directory".into()))?.clone();
         let stored = user.stored_home.clone().ok_or_else(|| Error::Protocol("our home hasn't moved".into()))?;
-        let quotas: std::collections::HashMap<_, _> = crate::writer_quota::get_writer_quotas(&user.signer, self.poster.as_ref())
+        let quotas: std::collections::HashMap<_, _> = crate::writer_quota::get_writer_quotas(user, self.poster.as_ref())
             .await
             .unwrap_or_default()
             .into_iter()
@@ -1798,12 +1791,20 @@ impl UserContext {
 
     // ---- storage quota / usage --------------------------------------------
 
+    /// A GET authorised by our session's auth key, or else our identity's signed time.
+    async fn with_signed_time(&self, path: &str, url: &str) -> Result<Vec<u8>> {
+        let user = self.require_user()?;
+        let poster = self.poster.as_ref();
+        user.authoriser
+            .with_signed_time(poster, path, |auth| async move { crate::signed_request::send(poster, url, "auth", &auth).await })
+            .await
+    }
+
     /// The storage quota granted to this account, in bytes (`getQuota`).
     pub async fn get_quota(&self) -> Result<i64> {
         let user = self.require_user()?;
-        let auth = signed_now(&user.signer.secret)?;
         let url = format!("{SPACE_USAGE_URL}quota?owner={}", url_encode(&user.identity.to_string()));
-        parse_cbor_long(&crate::signed_request::send(self.poster.as_ref(), &url, "auth", &auth).await?)
+        parse_cbor_long(&self.with_signed_time(&format!("{SPACE_USAGE_URL}quota"), &url).await?)
     }
 
     /// The hostname serving this user's secret/public links (`getLinkHost`), for
@@ -1828,9 +1829,8 @@ impl UserContext {
 
     async fn usage(&self, local: bool) -> Result<i64> {
         let user = self.require_user()?;
-        let auth = signed_now(&user.signer.secret)?;
         let url = format!("{SPACE_USAGE_URL}usage?owner={}&local={local}", url_encode(&user.identity.to_string()));
-        parse_cbor_long(&crate::signed_request::send(self.poster.as_ref(), &url, "auth", &auth).await?)
+        parse_cbor_long(&self.with_signed_time(&format!("{SPACE_USAGE_URL}usage"), &url).await?)
     }
 
     /// Request additional storage quota (`requestSpace`). The server may grant it
@@ -1858,12 +1858,11 @@ impl UserContext {
     /// payment session.
     pub async fn get_payment_properties(&self, new_client_secret: bool) -> Result<PaymentProperties> {
         let user = self.require_user()?;
-        let auth = signed_now(&user.signer.secret)?;
         let url = format!(
             "{SPACE_USAGE_URL}payment-properties?owner={}&new-client-secret={new_client_secret}",
             url_encode(&user.identity.to_string()),
         );
-        let res = crate::signed_request::send(self.poster.as_ref(), &url, "auth", &auth).await?;
+        let res = self.with_signed_time(&format!("{SPACE_USAGE_URL}payment-properties"), &url).await?;
         PaymentProperties::from_cbor(&CborObject::from_bytes(&res)?)
     }
 

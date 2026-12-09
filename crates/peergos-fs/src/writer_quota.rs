@@ -94,13 +94,17 @@ pub async fn set_writer_quota(
 }
 
 /// Every capped writing space of the owner (`writer-quotas`).
-pub async fn get_writer_quotas(
-    identity: &SigningPrivateKeyAndPublicHash,
-    poster: &dyn HttpPoster,
-) -> Result<Vec<WriterUsageInfo>> {
-    let auth = sign_request(&identity.secret, &format!("{SPACE_USAGE_URL}writer-quotas"), &[])?;
-    let url = format!("{SPACE_USAGE_URL}writer-quotas?owner={}", url_encode(&identity.public_key_hash.to_string()));
-    CborObject::from_bytes(&send(poster, &url, "auth", &auth).await?)?
+pub async fn get_writer_quotas(user: &crate::login::LoggedInUser, poster: &dyn HttpPoster) -> Result<Vec<WriterUsageInfo>> {
+    let path = format!("{SPACE_USAGE_URL}writer-quotas");
+    let url = format!("{SPACE_USAGE_URL}writer-quotas?owner={}", url_encode(&user.identity.to_string()));
+    let res = user
+        .authoriser
+        .with_signed_request(poster, &path, |auth| {
+            let url = &url;
+            async move { send(poster, url, "auth", &auth).await }
+        })
+        .await?;
+    CborObject::from_bytes(&res)?
         .as_list()
         .ok_or_else(|| Error::Protocol("expected a CBOR list".into()))?
         .iter()
@@ -108,21 +112,41 @@ pub async fn get_writer_quotas(
         .collect()
 }
 
-/// The cap on and usage of `writer` (`writer-usage`), signed by the writer or by
-/// the owner's identity key.
+fn writer_usage_path(owner: &PublicKeyHash, writer: &PublicKeyHash) -> String {
+    format!("{SPACE_USAGE_URL}writer-usage/{owner}/{writer}")
+}
+
+async fn writer_usage(owner: &PublicKeyHash, writer: &PublicKeyHash, auth: &[u8], poster: &dyn HttpPoster) -> Result<WriterUsageInfo> {
+    let url = format!(
+        "{SPACE_USAGE_URL}writer-usage?owner={}&writer={}",
+        url_encode(&owner.to_string()),
+        url_encode(&writer.to_string())
+    );
+    WriterUsageInfo::from_cbor(&CborObject::from_bytes(&send(poster, &url, "auth", auth).await?)?)
+}
+
+/// The cap on and usage of `writer` (`writer-usage`), signed by the writer.
 pub async fn get_writer_usage(
     owner: &PublicKeyHash,
     writer: &PublicKeyHash,
     signer: &SecretSigningKey,
     poster: &dyn HttpPoster,
 ) -> Result<WriterUsageInfo> {
-    let auth = sign_request(signer, &format!("{SPACE_USAGE_URL}writer-usage/{owner}/{writer}"), &[])?;
-    let url = format!(
-        "{SPACE_USAGE_URL}writer-usage?owner={}&writer={}",
-        url_encode(&owner.to_string()),
-        url_encode(&writer.to_string())
-    );
-    WriterUsageInfo::from_cbor(&CborObject::from_bytes(&send(poster, &url, "auth", &auth).await?)?)
+    let auth = sign_request(signer, &writer_usage_path(owner, writer), &[])?;
+    writer_usage(owner, writer, &auth, poster).await
+}
+
+/// The cap on and usage of one of our writers, authorised as its owner.
+pub async fn get_own_writer_usage(
+    user: &crate::login::LoggedInUser,
+    writer: &PublicKeyHash,
+    poster: &dyn HttpPoster,
+) -> Result<WriterUsageInfo> {
+    user.authoriser
+        .with_signed_request(poster, &writer_usage_path(&user.identity, writer), |auth| async move {
+            writer_usage(&user.identity, writer, &auth, poster).await
+        })
+        .await
 }
 
 impl UserContext {
@@ -158,13 +182,13 @@ impl UserContext {
     pub async fn get_write_share_quota(&self, path: &str) -> Result<WriterUsageInfo> {
         let file = self.write_share_root(path).await?;
         let user = self.user().ok_or_else(|| Error::Protocol("not signed in".into()))?;
-        get_writer_usage(&user.identity, &file.capability().writer, &user.signer.secret, self.poster().as_ref()).await
+        get_own_writer_usage(user, &file.capability().writer, self.poster().as_ref()).await
     }
 
     /// Every writing space of ours with a limit on its space (`getWriteShareQuotas`).
     pub async fn get_write_share_quotas(&self) -> Result<Vec<WriterUsageInfo>> {
         let user = self.user().ok_or_else(|| Error::Protocol("not signed in".into()))?;
-        get_writer_quotas(&user.signer, self.poster().as_ref()).await
+        get_writer_quotas(user, self.poster().as_ref()).await
     }
 
     /// For a folder someone shared with us with write access: how much space is

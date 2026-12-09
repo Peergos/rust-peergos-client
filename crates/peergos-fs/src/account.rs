@@ -28,8 +28,14 @@ pub async fn list_second_factors(
     user: &LoggedInUser,
     poster: &dyn HttpPoster,
 ) -> Result<Vec<MultiFactorAuthMethod>> {
-    let auth = signed_auth(user, "listMfa", &[])?;
-    let res = send(poster, &format!("{LOGIN_URL}listMfa?username={}", user.username), "auth", &auth).await?;
+    let url = format!("{LOGIN_URL}listMfa?username={}", user.username);
+    let res = user
+        .authoriser
+        .with_signed_request(poster, &format!("{LOGIN_URL}listMfa"), |auth| {
+            let url = &url;
+            async move { send(poster, url, "auth", &auth).await }
+        })
+        .await?;
     CborObject::from_bytes(&res)?
         .as_list()
         .ok_or_else(|| Error::Cbor("listMfa did not return a list".into()))?
