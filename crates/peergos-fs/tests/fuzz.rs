@@ -4,7 +4,8 @@
 //! - a change that's interrupted either happens or doesn't, and if not, trying again works
 //! - the files are all there, with the right contents, and shared with the right friends
 //! - friends can open what's shared with them, and nothing else, even with access they kept
-//!   from before
+//!   from before, and see one version of each thing
+//! - they can write where they should, and nowhere else, with a key the server accepts
 //!
 //! If a run of changes fails, a shorter one that also does is found. To try more of them:
 //!
@@ -12,18 +13,22 @@
 //! PROPTEST_CASES=1000 cargo test --release -p peergos-fs --test fuzz
 //! ```
 
+use peergos_core::keys::SigningPrivateKeyAndPublicHash;
 use peergos_core::mutable::MutablePointers;
-use peergos_core::{ContentAddressedStorage, HttpPoster};
+use peergos_core::ContentAddressedStorage;
 use peergos_fs::capability::AbsoluteCapability;
 use peergos_fs::login::LoggedInUser;
 use peergos_fs::{Access, FileWrapper, UserContext};
 use peergos_mock_server::MockServer;
 use proptest::prelude::*;
+use proptest::sample::Index;
 use proptest::test_runner::TestRunner;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+
+mod common;
+use common::DroppingPoster;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -51,12 +56,12 @@ fn is_at_or_below(path: &str, ancestor: &str) -> bool {
     path.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn pick<T>(from: impl IntoIterator<Item = T>, n: usize) -> Option<T> {
+fn pick<T>(from: impl IntoIterator<Item = T>, n: Index) -> Option<T> {
     let mut from: Vec<T> = from.into_iter().collect();
     if from.is_empty() {
         return None;
     }
-    Some(from.swap_remove(n % from.len()))
+    Some(from.swap_remove(n.index(from.len())))
 }
 
 fn access(writable: bool) -> Access {
@@ -85,16 +90,16 @@ enum Change {
     Unshare { path: String, friend: String, access: Access },
 }
 
-/// What to change, with numbers to pick from what's there at the time.
+/// What to change, with indexes to pick from what's there at the time.
 #[derive(Clone, Copy, Debug)]
 enum Choice {
-    Mkdir { folder: usize, name: usize },
-    Upload { folder: usize, name: usize },
-    Delete { item: usize },
-    Rename { item: usize, name: usize },
-    Move { item: usize, folder: usize, keep_access: bool },
-    Share { item: usize, friend: usize, writable: bool },
-    Unshare { share: usize },
+    Mkdir { folder: Index, name: usize },
+    Upload { folder: Index, name: usize },
+    Delete { item: Index },
+    Rename { item: Index, name: usize },
+    Move { item: Index, folder: Index, keep_access: bool },
+    Share { item: Index, friend: usize, writable: bool },
+    Unshare { share: Index },
 }
 
 /// Where the connection is cut.
@@ -105,6 +110,16 @@ enum Cut {
     AfterCommit(i64),
 }
 
+impl Cut {
+    /// Which commit, and whether it reaches the server.
+    fn at(self) -> (i64, bool) {
+        match self {
+            Cut::BeforeCommit(nth) => (nth, false),
+            Cut::AfterCommit(nth) => (nth, true),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Step {
     choice: Choice,
@@ -112,7 +127,8 @@ struct Step {
 }
 
 fn step() -> impl Strategy<Value = Step> {
-    let n = || 0..20usize;
+    // from however many there are, as that isn't known yet
+    let n = any::<Index>;
     let choice = prop_oneof![
         3 => (n(), 0..NAMES.len()).prop_map(|(folder, name)| Choice::Mkdir { folder, name }),
         3 => (n(), 0..NAMES.len()).prop_map(|(folder, name)| Choice::Upload { folder, name }),
@@ -279,52 +295,6 @@ impl Model {
     }
 }
 
-/// A connection that can be cut.
-struct Connection {
-    server: Arc<dyn HttpPoster>,
-    commits_left: AtomicI64,
-    reaches_server: AtomicBool,
-}
-
-impl Connection {
-    fn cut(&self, cut: Cut) {
-        let (nth, reaches_server) = match cut {
-            Cut::BeforeCommit(nth) => (nth, false),
-            Cut::AfterCommit(nth) => (nth, true),
-        };
-        self.reaches_server.store(reaches_server, Ordering::SeqCst);
-        self.commits_left.store(nth, Ordering::SeqCst);
-    }
-
-    /// Returns whether it got as far as being cut.
-    fn reconnect(&self) -> bool {
-        self.commits_left.swap(i64::MAX, Ordering::SeqCst) <= 0
-    }
-}
-
-#[async_trait::async_trait]
-impl HttpPoster for Connection {
-    async fn get(&self, url: &str) -> peergos_core::Result<Vec<u8>> {
-        self.server.get(url).await
-    }
-    async fn post(&self, url: &str, payload: Vec<u8>, unzip: bool, timeout_ms: i32) -> peergos_core::Result<Vec<u8>> {
-        if url.contains("mutable/setPointer") || url.contains("bulk/commit") {
-            let commits_left = self.commits_left.fetch_sub(1, Ordering::SeqCst);
-            if commits_left == 1 && self.reaches_server.load(Ordering::SeqCst) {
-                self.server.post(url, payload, unzip, timeout_ms).await?;
-                return Err(peergos_core::Error::Http("connection cut".into()));
-            }
-            if commits_left <= 1 {
-                return Err(peergos_core::Error::Http("connection cut".into()));
-            }
-        }
-        self.server.post(url, payload, unzip, timeout_ms).await
-    }
-    async fn put(&self, url: &str, body: Vec<u8>, headers: Vec<(String, String)>) -> peergos_core::Result<Vec<u8>> {
-        self.server.put(url, body, headers).await
-    }
-}
-
 /// What every run of changes starts from.
 struct Start {
     server: MockServer,
@@ -364,15 +334,10 @@ impl Start {
     }
 
     async fn run(&self, steps: &[Step]) -> std::result::Result<(), TestCaseError> {
-        let connection = Arc::new(Connection {
-            server: self.server.fork().poster(),
-            commits_left: AtomicI64::new(i64::MAX),
-            reaches_server: AtomicBool::new(false),
-        });
-        let poster: Arc<dyn HttpPoster> = connection.clone();
-        let store: Arc<dyn ContentAddressedStorage> = Arc::new(peergos_core::HttpStorage::new(poster.clone(), true));
-        let mutable: Arc<dyn MutablePointers> = Arc::new(peergos_core::mutable::HttpMutablePointers::new(poster.clone()));
+        let server = self.server.fork();
+        let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
         let mut run = Run {
+            server,
             connection,
             alice: UserContext::from_session(self.alice.clone(), poster, store.clone(), mutable.clone()),
             store,
@@ -388,7 +353,8 @@ impl Start {
 
 /// A run of changes.
 struct Run<'a> {
-    connection: Arc<Connection>,
+    server: MockServer,
+    connection: Arc<DroppingPoster>,
     store: Arc<dyn ContentAddressedStorage>,
     mutable: Arc<dyn MutablePointers>,
     alice: UserContext,
@@ -405,8 +371,8 @@ impl Run<'_> {
             let Some(change) = model.choose(step.choice, i) else { continue };
             let after = model.after(&change);
             let mut log = format!("{change:?}");
-            if let Some(cut) = step.cut {
-                self.connection.cut(cut);
+            if let Some((nth, reaches_server)) = step.cut.map(Cut::at) {
+                self.connection.cut_at(nth, reaches_server);
             }
             let result = self.make(&change).await;
             let was_cut = self.connection.reconnect();
@@ -516,34 +482,82 @@ impl Run<'_> {
         caps.extend(peergos_fs::read_shared_capabilities(folder, self.store.clone(), self.mutable.as_ref()).await?);
         caps.extend(peergos_fs::read_write_shared_capabilities(folder, self.store.clone(), self.mutable.as_ref()).await?);
 
-        let mut opens = BTreeMap::new();
+        let mut opens: BTreeMap<String, (bool, Contents)> = BTreeMap::new();
         let mut seen: Vec<AbsoluteCapability> = Vec::new();
         for cap in caps {
             if seen.contains(&cap) {
                 continue;
             }
             seen.push(cap.clone());
-            let opened = FileWrapper::from_cap(cap.clone(), "", "", None, None, self.store.clone(), self.mutable.clone()).await;
-            let Ok(file) = opened else { continue };
+            let file = match FileWrapper::from_cap(cap.clone(), "", "", None, None, self.store.clone(), self.mutable.clone()).await {
+                Ok(file) => file,
+                Err(e) if is_gone(&e) => continue,
+                Err(e) => return Err(format!("{} couldn't open something shared with them: {e}", FRIENDS[friend]).into()),
+            };
             let path = peergos_fs::reconstruct_link_path(&cap, self.store.clone(), self.mutable.as_ref()).await?;
             let path = path.trim_start_matches("/alice/").to_string();
             // being friends shares some things elsewhere
             if !is_at_or_below(&path, ROOT) {
                 continue;
             }
-            let mut todo = vec![(path, file)];
-            while let Some((path, file)) = todo.pop() {
-                if !seen.contains(file.capability()) {
-                    seen.push(file.capability().clone());
+            let mut todo = vec![(path, file, None)];
+            while let Some((path, file, reached_with)) = todo.pop() {
+                let cap = file.capability().clone();
+                if !seen.contains(&cap) {
+                    seen.push(cap.clone());
                 }
-                let contents = open(&file, &path, &mut todo).await?;
-                let (writable, _) = opens.entry(path).or_insert((false, contents));
-                *writable |= file.capability().w_base_key.is_some();
+                let signer = self.signer_for(&cap, reached_with).await;
+                // with a signer the server would accept, which it doesn't once Alice stops it
+                let writable = match &signer {
+                    Some(signer) => {
+                        signer.public_key_hash == cap.writer && self.server.is_authorized(&cap.owner, &cap.writer).await?
+                    }
+                    None => false,
+                };
+                let contents = if file.is_directory() {
+                    for child in file.children().await? {
+                        todo.push((format!("{path}/{}", child.name()), child, signer.clone()));
+                    }
+                    None
+                } else {
+                    Some(String::from_utf8(file.read().await?)?)
+                };
+                match opens.get_mut(&path) {
+                    None => {
+                        opens.insert(path, (writable, contents));
+                    }
+                    // as Java's fuzzer checks
+                    Some((_, before)) if *before != contents => {
+                        let friend = FRIENDS[friend];
+                        return Err(format!("{friend} sees {path} as both {before:?} and {contents:?}").into());
+                    }
+                    Some((could_write, _)) => *could_write |= writable,
+                }
             }
         }
         self.kept[friend] = seen;
         Ok(opens)
     }
+
+    /// The signer a friend would write to `cap` with: its writing space's own, if it's the top of
+    /// one, or else the one it was reached with.
+    async fn signer_for(
+        &self,
+        cap: &AbsoluteCapability,
+        reached_with: Option<SigningPrivateKeyAndPublicHash>,
+    ) -> Option<SigningPrivateKeyAndPublicHash> {
+        cap.w_base_key.as_ref()?;
+        match peergos_fs::recover_signer(cap, self.store.clone(), self.mutable.as_ref()).await {
+            Ok(own) => Some(own),
+            Err(_) => reached_with,
+        }
+    }
+}
+
+/// Whether opening something failed because it isn't there any more, as when its keys have been
+/// changed or it's been deleted, rather than for some other reason.
+fn is_gone(e: &peergos_core::Error) -> bool {
+    matches!(e, peergos_core::Error::Protocol(m) if m == "map key not found in tree" || m.ends_with(" has no pointer"))
 }
 
 /// Read a file, or add what's in a folder to `todo`.

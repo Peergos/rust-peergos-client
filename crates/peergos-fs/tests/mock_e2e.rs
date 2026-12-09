@@ -6,8 +6,11 @@ use peergos_core::mutable::MutablePointers;
 use peergos_core::{ContentAddressedStorage, HttpPoster};
 use peergos_fs::UserContext;
 use peergos_mock_server::MockServer;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+
+mod common;
+use common::DroppingPoster;
 
 type Poster = Arc<dyn HttpPoster>;
 type Store = Arc<dyn ContentAddressedStorage>;
@@ -4031,86 +4034,10 @@ async fn read_and_rewrite_4mib_chunk_file() {
 // Interrupted uploads
 // ---------------------------------------------------------------------------
 
-/// A connection that can drop at a chosen commit.
-struct DroppingPoster {
-    inner: Poster,
-    commits_left: AtomicI64,
-    /// Whether the commit reaches the server, so only the reply to it is lost.
-    reaches_server: AtomicBool,
-    /// Whether every commit after it is dropped too.
-    stays_down: AtomicBool,
-    reads_left: AtomicI64,
-}
-
 // The commits of a two chunk upload: its transaction record, its two chunks, then the link
 // to it along with removing the record.
 const FIRST_CHUNK_COMMIT: i64 = 2;
 const UPLOAD_COMMITS: i64 = 4;
-
-impl DroppingPoster {
-    fn connect(server: &MockServer) -> (Arc<DroppingPoster>, Poster, Store, Mut) {
-        let connection = Arc::new(DroppingPoster {
-            inner: server.poster(),
-            commits_left: AtomicI64::new(0),
-            reaches_server: AtomicBool::new(false),
-            stays_down: AtomicBool::new(false),
-            reads_left: AtomicI64::new(0),
-        });
-        let poster: Poster = connection.clone();
-        let store: Store = Arc::new(peergos_core::HttpStorage::new(poster.clone(), true));
-        let mutable: Mut = Arc::new(peergos_core::mutable::HttpMutablePointers::new(poster.clone()));
-        (connection, poster, store, mutable)
-    }
-
-    /// Drop the connection at the `nth` commit from now.
-    fn drop_at(&self, nth: i64, reaches_server: bool) {
-        self.reaches_server.store(reaches_server, Ordering::SeqCst);
-        self.commits_left.store(nth, Ordering::SeqCst);
-    }
-
-    /// Drop the connection at the `nth` commit from now, and every one after, until it's
-    /// reconnected.
-    fn cut_at(&self, nth: i64, reaches_server: bool) {
-        self.drop_at(nth, reaches_server);
-        self.stays_down.store(true, Ordering::SeqCst);
-    }
-
-    fn reconnect(&self) {
-        self.stays_down.store(false, Ordering::SeqCst);
-        self.commits_left.store(0, Ordering::SeqCst);
-    }
-
-    /// Drop only the `nth` read from now. Returns whether there's one still to be dropped.
-    fn drop_read(&self, nth: i64) -> bool {
-        self.reads_left.swap(nth, Ordering::SeqCst) > 0
-    }
-}
-
-#[async_trait::async_trait]
-impl HttpPoster for DroppingPoster {
-    async fn get(&self, url: &str) -> peergos_core::Result<Vec<u8>> {
-        if self.reads_left.fetch_sub(1, Ordering::SeqCst) == 1 {
-            return Err(peergos_core::Error::Http("connection dropped".into()));
-        }
-        self.inner.get(url).await
-    }
-    async fn post(&self, url: &str, payload: Vec<u8>, unzip: bool, timeout_ms: i32) -> peergos_core::Result<Vec<u8>> {
-        let is_commit = url.contains("mutable/setPointer") || url.contains("bulk/commit");
-        if is_commit {
-            let commits_left = self.commits_left.fetch_sub(1, Ordering::SeqCst);
-            if commits_left == 1 && self.reaches_server.load(Ordering::SeqCst) {
-                self.inner.post(url, payload.clone(), unzip, timeout_ms).await?;
-            }
-            if commits_left == 1 || (commits_left < 1 && self.stays_down.load(Ordering::SeqCst)) {
-                return Err(peergos_core::Error::Http("connection dropped".into()));
-            }
-        }
-        self.inner.post(url, payload, unzip, timeout_ms).await
-    }
-    async fn put(&self, url: &str, body: Vec<u8>, headers: Vec<(String, String)>) -> peergos_core::Result<Vec<u8>> {
-        self.inner.put(url, body, headers).await
-    }
-}
 
 fn test_data(len: u64) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8).collect()

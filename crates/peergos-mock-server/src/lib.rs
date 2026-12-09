@@ -433,7 +433,7 @@ impl MockServer {
     /// reachable in the owner's owned-writer tree (each WriterData's `owned` champ
     /// lists the writers it owns). A writer removed from that tree by
     /// `deAuthoriseSigner` is rejected.
-    async fn is_authorized(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> Result<bool> {
+    pub async fn is_authorized(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> Result<bool> {
         let target = pkh_key(writer);
         if pkh_key(owner) == target {
             return Ok(true);
