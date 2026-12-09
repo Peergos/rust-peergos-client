@@ -2113,7 +2113,8 @@ async fn reshare_below(
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<()> {
-    let path = path.trim_matches('/');
+    // as the records are
+    let path = path.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/");
     let prefix = format!("{path}/");
     let wanted = |full: &str| full.starts_with(&prefix) || (include_path && full == path);
     for (dir, state) in get_all_shares(user, store.clone(), mutable).await? {
@@ -2310,21 +2311,10 @@ async fn unshare_read_exactly(
 ) -> Result<()> {
     let file_path = join_path(parent_path, child_name);
     let (dir_path, filename) = split_path(&file_path);
-
-    // Who currently has read access, minus the revoked users.
-    let current: BTreeSet<String> =
-        get_shared_with(user, &file_path, Access::Read, store.clone(), mutable).await?.into_iter().collect();
-    let revoked: BTreeSet<String> = revoked_users.iter().cloned().collect();
-    let remaining: Vec<String> = current.difference(&revoked).cloned().collect();
-
-    // The home writer signs writes into any of our plain subdirectories (a nested
-    // parent shares it but carries no signer link of its own).
-    let home = user.home().ok_or_else(|| Error::Protocol("no home directory".into()))?;
-    let home_signer = recover_signer(home, store.clone(), mutable).await?;
+    let signer = signer_for(user, parent_path, parent_cap, store.clone(), mutable).await?;
 
     // Rotate the child's keys, so any capability the revoked users cached no longer works.
-    let new_cap =
-        crate::rotate_child_read_keys(parent_cap, child_name, Some(home_signer), user.mirror_bat_id().as_ref(), store.clone(), mutable).await?;
+    crate::rotate_child_read_keys(parent_cap, child_name, Some(signer), user.mirror_bat_id().as_ref(), store.clone(), mutable).await?;
 
     // Update the cache: drop the revoked users.
     let mut state = read_shared_with_at(user, &dir_path, store.clone(), mutable).await?;
@@ -2338,12 +2328,8 @@ async fn unshare_read_exactly(
     }
     write_shared_with_at(user, &dir_path, &state, store.clone(), mutable).await?;
 
-    // Reshare the new capability to everyone who still has access.
-    for friend in &remaining {
-        append_cap_to_friend(user, friend, READ_SHARING_FILE, &new_cap.read_only(), store.clone(), mutable)
-            .await?;
-    }
-    reshare_below(user, &join_path(parent_path, child_name), false, store, mutable).await?;
+    // Send the new capabilities to everyone who still has access, for viewing or editing.
+    reshare_below(user, &file_path, true, store, mutable).await?;
     Ok(())
 }
 
@@ -2389,14 +2375,12 @@ async fn unshare_write_exactly(
     let revoked: BTreeSet<String> = revoked_users.iter().cloned().collect();
     let remaining_writers: Vec<String> = cur_writers.difference(&revoked).cloned().collect();
 
-    // The home writer signs writes into any of our plain subdirectories.
-    let home = user.home().ok_or_else(|| Error::Protocol("no home directory".into()))?;
-    let home_signer = recover_signer(home, store.clone(), mutable).await?;
+    let signer = signer_for(user, parent_path, parent_cap, store.clone(), mutable).await?;
 
     // Rotate to a new writer subspace: invalidates the revoked users' cached
     // writable capabilities and deauthorises the old writer.
     let new_target =
-        crate::force_rotate_child_to_new_writer(parent_cap, child_name, Some(home_signer), user.mirror_bat_id().as_ref(), store.clone(), mutable)
+        crate::force_rotate_child_to_new_writer(parent_cap, child_name, Some(signer), user.mirror_bat_id().as_ref(), store.clone(), mutable)
             .await?;
 
     // Update the cache: drop the revoked writers.
@@ -2611,19 +2595,55 @@ async fn resolve_home_path(
         let Some(e) = list_directory(&cur, store.clone(), mutable).await?.into_iter().find(|e| e.name == comp) else {
             return Ok(None);
         };
-        let props = crate::retrieve_file_metadata(&e.cap, store.clone(), mutable).await?.1;
-        cur = if props.is_link {
-            list_directory(&e.cap, store.clone(), mutable)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::Protocol("link node has no target".into()))?
-                .cap
-        } else {
-            e.cap
-        };
+        cur = through_link(e.cap, store.clone(), mutable).await?;
     }
     Ok(Some(cur))
+}
+
+/// What a capability leads to: itself, or if it's a link node, its target.
+async fn through_link(
+    cap: AbsoluteCapability,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<AbsoluteCapability> {
+    if !crate::retrieve_file_metadata(&cap, store.clone(), mutable).await?.1.is_link {
+        return Ok(cap);
+    }
+    Ok(list_directory(&cap, store, mutable)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Protocol("link node has no target".into()))?
+        .cap)
+}
+
+/// The signer for writes into the folder at home-relative `path`, whose capability is
+/// `cap`: that of the writing space it's in. Inside one shared for editing, that isn't the
+/// home folder's, and a plain folder doesn't hold it, so it's found by following the path.
+async fn signer_for(
+    user: &LoggedInUser,
+    path: &str,
+    cap: &AbsoluteCapability,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<peergos_core::keys::SigningPrivateKeyAndPublicHash> {
+    if let Ok(signer) = recover_signer(cap, store.clone(), mutable).await {
+        return Ok(signer);
+    }
+    let home = user.home().ok_or_else(|| Error::Protocol("no home directory".into()))?;
+    let mut signer = recover_signer(home, store.clone(), mutable).await?;
+    let mut cur = home.clone();
+    for comp in path.split('/').filter(|c| !c.is_empty()) {
+        let Some(e) = list_directory(&cur, store.clone(), mutable).await?.into_iter().find(|e| e.name == comp) else {
+            // not a path in the home folder
+            break;
+        };
+        cur = through_link(e.cap, store.clone(), mutable).await?;
+        if let Ok(s) = recover_signer(&cur, store.clone(), mutable).await {
+            signer = s;
+        }
+    }
+    Ok(signer)
 }
 
 fn parent_and_name(path: &str) -> (String, String) {

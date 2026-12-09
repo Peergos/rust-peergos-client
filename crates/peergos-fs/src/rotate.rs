@@ -369,6 +369,7 @@ impl<'a> Rotation<'a> {
             return Ok(());
         }
         let signer = self.changes[writer].signer.as_ref().expect("touched writers have a signer");
+        ensure_signs_for(signer, writer)?;
         let (pointer, wd, mut tree) = writing_space::open_tree(&self.owner, writer, self.store, self.mutable).await?;
         for mk in removes {
             champ_remove_entry(&mut tree, signer, mk, &self.tid).await?;
@@ -532,6 +533,7 @@ pub(crate) async fn move_rotating_keys(
     target_node: &CryptreeNode,
     new_name: &str,
     entry_signer: Option<SigningPrivateKeyAndPublicHash>,
+    target_signer: Option<SigningPrivateKeyAndPublicHash>,
     mirror_bat: Option<&BatId>,
     store: &Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
@@ -552,7 +554,7 @@ pub(crate) async fn move_rotating_keys(
     let to = recover_signer(target_dir, store.clone(), mutable)
         .await
         .ok()
-        .or_else(|| entry_signer.clone().filter(|s| s.public_key_hash == target_dir.writer))
+        .or_else(|| target_signer.filter(|s| s.public_key_hash == target_dir.writer))
         .ok_or_else(|| Error::Protocol("no writer signer for target".into()))?;
     let file_signer = recover_signer(&file_cap, store.clone(), mutable).await.unwrap_or_else(|_| from.clone());
 

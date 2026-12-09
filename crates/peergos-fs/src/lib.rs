@@ -173,7 +173,7 @@ pub async fn create_secret_link(
     mutable: &dyn MutablePointers,
 ) -> Result<SecretLink> {
     let link = SecretLink::create(cap.owner.clone())?;
-    put_secret_link(std::slice::from_ref(cap), &link, user_password, expiry_epoch_secs, max_retrievals, signer, mirror_bat, store, mutable).await?;
+    put_secret_link(std::slice::from_ref(cap), &link, None, user_password, expiry_epoch_secs, max_retrievals, signer, mirror_bat, store, mutable).await?;
     Ok(link)
 }
 
@@ -182,10 +182,14 @@ pub async fn create_secret_link(
 /// label/password after the target's keys rotate or its members change (Java
 /// `updateSecretLink`). Every cap must belong to the link's owner. Returns the cid
 /// of the stored link target.
+///
+/// `existing` is the link's value now, or `None` for a new link. It fails if that has
+/// changed, so a link another device deleted or changed isn't brought back or overwritten.
 #[allow(clippy::too_many_arguments)]
 pub async fn put_secret_link(
     caps: &[AbsoluteCapability],
     link: &SecretLink,
+    existing: Option<&Cid>,
     user_password: &str,
     expiry_epoch_secs: Option<i64>,
     max_retrievals: Option<i64>,
@@ -211,7 +215,7 @@ pub async fn put_secret_link(
             peergos_core::storage::MAX_BLOCK_SIZE
         )));
     }
-    add_secret_link(&link.owner, signer, link.label, &target, mirror_bat, &store, mutable).await
+    add_secret_link(&link.owner, signer, link.label, &target, existing, mirror_bat, &store, mutable).await
 }
 
 /// The secret-link CHAMP key for a label: sha256 of its 8 little-endian bytes
@@ -232,11 +236,13 @@ fn writer_data_with_link_field(wd: &CborObject, field: &str, cid: &Cid) -> Resul
 
 /// Store `target` under `label` in the identity writer's secret-link CHAMP
 /// (`WriterData.addLink`) and commit the identity pointer, returning the target's cid.
+#[allow(clippy::too_many_arguments)]
 async fn add_secret_link(
     identity: &PublicKeyHash,
     signer: &SigningPrivateKeyAndPublicHash,
     label: i64,
     target: &SecretLinkTarget,
+    existing: Option<&Cid>,
     mirror_bat: Option<&BatWithId>,
     store: &Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
@@ -260,11 +266,16 @@ async fn add_secret_link(
     // (identity hasher), matching Java's SecretLinkChamp.
     let mut champ =
         ChampWrapper::create(identity.clone(), links_root, mirror_bat, store.clone(), identity_key_hasher()).await?;
+    let key = secret_link_key(label);
+    // checked here, as the champ accepts a missing key when it was given a value to expect
+    let expected = existing.map(|cid| CborObject::MerkleLink(cid.to_bytes()));
+    if champ.get(&key).await? != expected {
+        let what = if expected.is_some() { "changed or deleted" } else { "made" };
+        return Err(Error::Protocol(format!("This secret link was {what} somewhere else meanwhile. Try again.")));
+    }
 
     // Store the target block, then map label -> MerkleLink(target).
     let value_cid = put_block_signed(store.as_ref(), identity, signer, target.to_cbor().to_bytes(), &tid).await?;
-    let key = secret_link_key(label);
-    let expected = champ.get(&key).await?;
     champ.put(signer, &key, &expected, Some(CborObject::MerkleLink(value_cid.to_bytes())), &tid).await?;
 
     // Update WriterData.links and commit the identity pointer.
@@ -313,6 +324,26 @@ pub async fn delete_secret_link(
     }
     store.close_transaction(identity, &tid).await?;
     Ok(())
+}
+
+/// The value of the link `label` in the identity writer's secret-link CHAMP, if it's
+/// still there (`currentLinkHash`).
+pub(crate) async fn secret_link_value(
+    identity: &PublicKeyHash,
+    label: i64,
+    mirror_bat: Option<&BatWithId>,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Option<Cid>> {
+    let pointer = mutable.get_pointer_target(identity, identity, store.as_ref()).await?;
+    let Some(wd_cid) = pointer.updated else { return Ok(None) };
+    let wd = store.get(identity, &wd_cid, None).await?.ok_or_else(|| Error::Protocol("writer data missing".into()))?;
+    let Some(links_root) = wd.get("links").and_then(|c| c.as_link()) else { return Ok(None) };
+    let champ = ChampWrapper::create(identity.clone(), Cid::cast(links_root)?, mirror_bat, store.clone(), identity_key_hasher()).await?;
+    match champ.get(&secret_link_key(label)).await? {
+        Some(value) => Ok(Some(Cid::cast(value.as_link().ok_or_else(|| Error::Protocol("secret link isn't a link".into()))?)?)),
+        None => Ok(None),
+    }
 }
 
 /// The capabilities the link `label` holds, read from the identity writer's
@@ -2195,6 +2226,7 @@ async fn reupload_node(
     store: &Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<()> {
+    ensure_signs_for(signer, &cap.writer)?;
     let owner = &cap.owner;
     let pointer = mutable.get_pointer_target(owner, &cap.writer, store.as_ref()).await?;
     let wd_cid = pointer.updated.clone().ok_or_else(|| Error::Protocol("writer has no data".into()))?;
@@ -2770,6 +2802,7 @@ async fn reupload_nodes(
     store: &Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<()> {
+    ensure_signs_for(signer, &cap.writer)?;
     let owner = &cap.owner;
     let pointer = mutable.get_pointer_target(owner, &cap.writer, store.as_ref()).await?;
     let wd_cid = pointer.updated.clone().ok_or_else(|| Error::Protocol("writer has no data".into()))?;
@@ -3011,10 +3044,13 @@ pub async fn move_to(
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<AbsoluteCapability> {
-    move_to_as(source_parent_cap, name, target_dir_cap, name, keep_access, entry_signer, mirror_bat, store, mutable).await
+    move_to_as(source_parent_cap, name, target_dir_cap, name, keep_access, entry_signer.clone(), entry_signer, mirror_bat, store, mutable)
+        .await
 }
 
-/// [`move_to`], taking `new_name` in the target in the same write.
+/// [`move_to`], taking `new_name` in the target in the same write. `entry_signer` signs
+/// writes to the source, and `target_signer` to the target, where they aren't the top of a
+/// writing space: each is the signer it was found with, as [`FileWrapper::signer`].
 #[allow(clippy::too_many_arguments)]
 pub async fn move_to_as(
     source_parent_cap: &AbsoluteCapability,
@@ -3023,6 +3059,7 @@ pub async fn move_to_as(
     new_name: &str,
     keep_access: bool,
     entry_signer: Option<SigningPrivateKeyAndPublicHash>,
+    target_signer: Option<SigningPrivateKeyAndPublicHash>,
     mirror_bat: Option<&BatId>,
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
@@ -3063,18 +3100,20 @@ pub async fn move_to_as(
         Ok(child.cap)
     } else if keep_access && child.cap.writer == source_parent_cap.writer && target_dir_cap.owner == source_parent_cap.owner {
         writing_space::move_across_writing_spaces(
-            source_parent_cap, &child, name, target_dir_cap, &target_node, new_name, entry_signer, mirror_bat, store, mutable,
+            source_parent_cap, &child, name, target_dir_cap, &target_node, new_name, entry_signer, target_signer, mirror_bat, store,
+            mutable,
         )
         .await
     } else if !keep_access && target_dir_cap.owner == source_parent_cap.owner {
         rotate::move_rotating_keys(
-            source_parent_cap, &child, name, target_dir_cap, &target_node, new_name, entry_signer, mirror_bat, &store, mutable,
+            source_parent_cap, &child, name, target_dir_cap, &target_node, new_name, entry_signer, target_signer, mirror_bat, &store,
+            mutable,
         )
         .await
     } else {
         // a copy has all the data in it, and is complete before the original goes
         drop(paused);
-        let new_cap = copy_into(target_dir_cap, &child, new_name, entry_signer.clone(), mirror_bat, store.clone(), mutable).await?;
+        let new_cap = copy_into(target_dir_cap, &child, new_name, target_signer, mirror_bat, store.clone(), mutable).await?;
         delete_child(source_parent_cap, name, entry_signer, mirror_bat, store, mutable).await?;
         Ok(new_cap)
     }
@@ -3459,12 +3498,22 @@ async fn recommit_dir_chunk(
 
 /// Commit the directory's transaction: a new WriterData with the current champ
 /// root, then the signed CAS pointer update, then close the transaction.
+/// Refuse to sign an update to `writer` with another writer's key, which would put this
+/// writer's data in place of the signer's own.
+pub(crate) fn ensure_signs_for(signer: &SigningPrivateKeyAndPublicHash, writer: &PublicKeyHash) -> Result<()> {
+    if &signer.public_key_hash != writer {
+        return Err(Error::Protocol(format!("Can't sign for writer {writer} with another writer's key")));
+    }
+    Ok(())
+}
+
 async fn commit_dir_write(
     ctx: &DirWriteContext,
     dir_cap: &AbsoluteCapability,
     store: &Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<()> {
+    ensure_signs_for(&ctx.signer, &dir_cap.writer)?;
     let new_tree_root = ctx.champ.root_hash().clone();
     let new_wd = writer_data_with_tree(&ctx.wd_cbor, &new_tree_root)?;
     let new_wd_cid =
@@ -3529,12 +3578,17 @@ pub async fn update_file_properties(
 /// child's own chunk-0 properties (the authoritative name) and the parent's child
 /// link. Mirrors `FileWrapper.rename`.
 ///
-/// **Atomic**: both updates (the renamed child node and the renamed parent link)
-/// are written as fresh content-addressed blocks — orphaned and invisible while
-/// the mutable pointer still references the old `WriterData` — and are made live
-/// together by the single compare-and-swap pointer write in [`commit_dir_write`].
-/// If any step fails first, the function returns before that write and the old
-/// state is fully intact; the pointer CAS itself is all-or-nothing.
+/// Both updates (the renamed child node and the renamed parent link) are written as
+/// fresh content-addressed blocks — orphaned and invisible while the mutable pointer
+/// still references the old `WriterData` — and are made live together by the single
+/// compare-and-swap pointer write in [`commit_dir_write`]. If any step fails first,
+/// the function returns before that write and the old state is fully intact.
+///
+/// A child in a writing space of its own has its name there too, which takes a second
+/// commit. If that fails, the child is renamed in its parent but not in its own
+/// writing space. To make them one commit, pass the storage and pointers of a
+/// [`BufferedNetwork`], then call [`BufferedNetwork::commit_atomically`], as
+/// [`FileWrapper::rename_child`] does.
 pub async fn rename_child(
     dir_cap: &AbsoluteCapability,
     old_name: &str,
@@ -3547,6 +3601,9 @@ pub async fn rename_child(
     if !is_legal_name(new_name) {
         return Err(Error::Protocol(format!("illegal file name: {new_name}")));
     }
+    let mutable = &Snapshot::new(mutable);
+    // If buffered, commit both names together.
+    let _paused = mutable.pause_commits();
     let mut ctx = begin_dir_write(dir_cap, entry_signer, mirror_bat, &store, mutable).await?;
     let mut chunks = collect_dir_chunks(dir_cap, &ctx, &store).await?;
 
@@ -3610,7 +3667,22 @@ pub async fn rename_child(
     let (map_key, node, champ_value, children) = &chunks[chunk_index];
     recommit_dir_chunk(&mut ctx, dir_cap, &store, map_key, node, champ_value, children.clone()).await?;
 
-    commit_dir_write(&ctx, dir_cap, &store, mutable).await
+    commit_dir_write(&ctx, dir_cap, &store, mutable).await?;
+
+    // 3. If it's a link, whoever can open what it links to would still see the old name.
+    if props.is_link {
+        let target = list_directory(&child.to_absolute(dir_cap)?, store.clone(), mutable)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Protocol("link node has no target".into()))?
+            .cap;
+        let signer = recover_signer(&target, store.clone(), mutable).await?;
+        let (node, mut props) = retrieve_file_metadata(&target, store.clone(), mutable).await?;
+        props.name = new_name.to_string();
+        reupload_node(&target, &node.update_properties(&target.r_base_key, props)?, &signer, &store, mutable).await?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

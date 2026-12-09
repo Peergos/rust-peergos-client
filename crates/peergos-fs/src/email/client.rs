@@ -305,10 +305,7 @@ impl EmailClient {
     /// Create a writable secret link for the `pending` directory so the bridge
     /// can access it (`EmailClient.connectToBridge`).
     pub async fn connect_to_bridge(&self, ctx: &UserContext) -> Result<String> {
-        let pending_path = format!("/{}/.apps/email/data/{}/pending",
-            ctx.username().ok_or_else(|| Error::Protocol("requires signed-in user".into()))?,
-            ACCOUNT);
-        ctx.create_secret_link(&pending_path, true, "", None, None).await
+        ctx.create_secret_link(&format!(".apps/email/data/{ACCOUNT}/pending"), true, "", None, None).await
     }
 }
 

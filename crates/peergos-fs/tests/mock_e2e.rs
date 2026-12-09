@@ -5799,3 +5799,445 @@ async fn interrupted_deletion() {
     }
     panic!("it never succeeded");
 }
+
+/// Alice, with a connection that can be cut, and a friend to share things with.
+struct Sharing {
+    connection: Arc<DroppingPoster>,
+    store: Store,
+    mutable: Mut,
+    alice: UserContext,
+    /// Where Bob finds what Alice has shared.
+    folder: peergos_fs::AbsoluteCapability,
+}
+
+impl Sharing {
+    async fn new() -> Sharing {
+        let server = MockServer::new();
+        let (connection, poster, store, mutable) = DroppingPoster::connect(&server);
+        sign_up("alice", "apw", &poster, &store, &mutable).await;
+        sign_up("bob", "bpw", &poster, &store, &mutable).await;
+        befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+        let alice = login("alice", "apw", &poster, &store, &mutable).await;
+        let bob = login("bob", "bpw", &poster, &store, &mutable).await;
+        let friends = peergos_fs::get_friends(bob.user().unwrap(), store.clone(), mutable.as_ref()).await.unwrap();
+        let folder = friends.into_iter().find(|e| e.owner_name == "alice").unwrap().pointer;
+        Sharing { connection, store, mutable, alice, folder }
+    }
+
+    async fn share(&self, path: &str, access: peergos_fs::Access) -> peergos_core::Result<()> {
+        match access {
+            peergos_fs::Access::Read => self.alice.share_read_access(path, "bob").await,
+            peergos_fs::Access::Write => self.alice.share_write_access(path, "bob").await,
+        }
+    }
+
+    async fn is_recorded(&self, path: &str, access: peergos_fs::Access) -> bool {
+        let user = self.alice.user().unwrap();
+        let friends = peergos_fs::get_shared_with(user, path, access, self.store.clone(), self.mutable.as_ref()).await.unwrap();
+        friends.contains(&"bob".to_string())
+    }
+
+    /// Whether Bob has been sent what it takes to write to `path`.
+    async fn bob_can_write(&self, path: &str) -> bool {
+        let (store, mutable) = (&self.store, self.mutable.as_ref());
+        for cap in peergos_fs::read_write_shared_capabilities(&self.folder, store.clone(), mutable).await.unwrap() {
+            let seen = peergos_fs::reconstruct_link_path(&cap, store.clone(), mutable).await;
+            if cap.w_base_key.is_some() && seen.is_ok_and(|seen| seen == format!("/alice/{path}")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether Bob can open `path`, seeing it as being there. An empty path is Alice's home
+    /// folder.
+    async fn bob_can_open(&self, path: &str) -> bool {
+        let (store, mutable) = (&self.store, self.mutable.as_ref());
+        let mut caps = peergos_fs::read_shared_capabilities(&self.folder, store.clone(), mutable).await.unwrap();
+        caps.extend(peergos_fs::read_write_shared_capabilities(&self.folder, store.clone(), mutable).await.unwrap());
+        let expected = if path.is_empty() { "/alice".to_string() } else { format!("/alice/{path}") };
+        for cap in caps {
+            let seen = peergos_fs::reconstruct_link_path(&cap, store.clone(), mutable).await;
+            if seen.is_ok_and(|seen| seen == expected) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Share a folder, cutting the connection at each commit in turn until it succeeds. Bob must be
+/// able to open it if it's recorded as shared, and not otherwise.
+async fn interrupt_share(access: peergos_fs::Access) {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    for (nth, reaches_server) in (1..20).flat_map(|nth| [(nth, false), (nth, true)]) {
+        let case = format!("cut at commit {nth}, which reached the server: {reaches_server}");
+        let name = format!("docs-{nth}-{reaches_server}");
+        home.mkdir(&name).await.unwrap();
+
+        sharing.connection.cut_at(nth, reaches_server);
+        let shared = sharing.share(&name, access).await.is_ok();
+        sharing.connection.reconnect();
+
+        let recorded = sharing.is_recorded(&name, access).await;
+        assert_eq!(sharing.bob_can_open(&name).await, recorded, "{case}: whether bob can open it");
+        if shared {
+            assert!(recorded, "{case}");
+            return;
+        }
+    }
+    panic!("it never succeeded");
+}
+
+#[tokio::test]
+async fn interrupted_share_read() {
+    interrupt_share(peergos_fs::Access::Read).await;
+}
+
+#[tokio::test]
+async fn interrupted_share_write() {
+    interrupt_share(peergos_fs::Access::Write).await;
+}
+
+/// Rename a shared file, cutting the connection at each commit in turn until it succeeds. It must
+/// still be shared, whichever name it ends up with.
+#[tokio::test]
+async fn interrupted_rename_of_shared_file() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    for (nth, reaches_server) in (1..20).flat_map(|nth| [(nth, false), (nth, true)]) {
+        let case = format!("cut at commit {nth}, which reached the server: {reaches_server}");
+        let (old, new) = (format!("old-{nth}-{reaches_server}"), format!("new-{nth}-{reaches_server}"));
+        home.upload(&old, b"data").await.unwrap();
+        sharing.share(&old, peergos_fs::Access::Read).await.unwrap();
+
+        sharing.connection.cut_at(nth, reaches_server);
+        let renamed = home.rename_child(&old, &new).await.is_ok();
+        sharing.connection.reconnect();
+
+        let path = if sharing.alice.get_by_path(&new).await.unwrap().is_some() { &new } else { &old };
+        assert!(sharing.is_recorded(path, peergos_fs::Access::Read).await, "{case}: it's no longer recorded as shared");
+        assert!(sharing.bob_can_open(path).await, "{case}: bob can't open it");
+        if renamed {
+            assert_eq!(path, &new, "{case}");
+            return;
+        }
+    }
+    panic!("it never succeeded");
+}
+
+/// The same for moving it to another writing space.
+#[tokio::test]
+async fn interrupted_move_of_shared_file() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("target").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "target", home.signer().cloned(), None, sharing.store.clone(), sharing.mutable.as_ref())
+        .await
+        .unwrap();
+    let target = sharing.alice.get_by_path("target").await.unwrap().unwrap();
+    for (nth, reaches_server) in (1..20).flat_map(|nth| [(nth, false), (nth, true)]) {
+        let case = format!("cut at commit {nth}, which reached the server: {reaches_server}");
+        let name = format!("file-{nth}-{reaches_server}");
+        let new = format!("target/{name}");
+        home.upload(&name, b"data").await.unwrap();
+        sharing.share(&name, peergos_fs::Access::Read).await.unwrap();
+
+        sharing.connection.cut_at(nth, reaches_server);
+        let moved = home.move_child(&name, &target, true).await.is_ok();
+        sharing.connection.reconnect();
+
+        let path = if sharing.alice.get_by_path(&new).await.unwrap().is_some() { &new } else { &name };
+        assert!(sharing.is_recorded(path, peergos_fs::Access::Read).await, "{case}: it's no longer recorded as shared");
+        assert!(sharing.bob_can_open(path).await, "{case}: bob can't open it");
+        if moved {
+            assert_eq!(path, &new, "{case}");
+            return;
+        }
+    }
+    panic!("it never succeeded");
+}
+
+/// A folder that's in its own writing space has its name there, as well as where it's linked to.
+#[tokio::test]
+async fn renamed_write_shared_folder_has_new_name() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("old").await.unwrap();
+    sharing.share("old", peergos_fs::Access::Write).await.unwrap();
+    assert!(sharing.bob_can_open("old").await);
+
+    home.rename_child("old", "new").await.unwrap();
+    assert!(sharing.bob_can_open("new").await, "bob sees the old name");
+}
+
+/// Stopping sharing something for viewing mustn't stop it being shared for editing.
+#[tokio::test]
+async fn unsharing_for_viewing_keeps_editing() {
+    let sharing = Sharing::new().await;
+    sharing.alice.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    sharing.share("docs", peergos_fs::Access::Write).await.unwrap();
+    sharing.share("docs", peergos_fs::Access::Read).await.unwrap();
+
+    sharing.alice.unshare_read_access("docs", &["bob".to_string()]).await.unwrap();
+    assert!(sharing.bob_can_write("docs").await, "bob can't edit it any more");
+}
+
+/// A plain folder doesn't hold its writer's key, so moving something into it from another
+/// writing space needs the key it was found with.
+#[tokio::test]
+async fn move_out_of_writing_space_into_plain_folder() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("target").await.unwrap();
+    home.mkdir("space").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "space", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    for keep_access in [true, false] {
+        let name = format!("docs-{keep_access}");
+        let space = ctx.get_by_path("space").await.unwrap().unwrap();
+        space.mkdir(&name).await.unwrap();
+        let target = ctx.get_by_path("target").await.unwrap().unwrap();
+
+        space.move_child(&name, &target, keep_access).await.unwrap_or_else(|e| panic!("keep access: {keep_access}: {e}"));
+        assert!(ctx.get_by_path(&format!("target/{name}")).await.unwrap().is_some());
+    }
+}
+
+/// What's below a folder shared for editing is signed for with its writer's key, not the home
+/// folder's.
+#[tokio::test]
+async fn revoking_deep_inside_folder_shared_for_editing() {
+    use peergos_fs::Access;
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("docs").await.unwrap().mkdir("a").await.unwrap().mkdir("b").await.unwrap();
+    sharing.share("docs", Access::Write).await.unwrap();
+    let bob = ["bob".to_string()];
+    for access in [Access::Read, Access::Write] {
+        sharing.share("docs/a/b", access).await.unwrap();
+        let revoked = match access {
+            Access::Read => sharing.alice.unshare_read_access("docs/a/b", &bob).await,
+            Access::Write => sharing.alice.unshare_write_access("docs/a/b", &bob).await,
+        };
+        revoked.unwrap_or_else(|e| panic!("stopping sharing it for {access:?}: {e}"));
+    }
+    assert!(sharing.alice.get_by_path("docs/a/b").await.unwrap().is_some());
+}
+
+/// Stopping sharing something with a friend rotates its keys, so a link to it has to be made
+/// again.
+#[tokio::test]
+async fn link_survives_revoking_a_friends_access() {
+    use peergos_fs::Access;
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("docs").await.unwrap().upload("a.txt", b"data").await.unwrap();
+    let link = sharing.alice.create_secret_link("docs", false, "", None, None).await.unwrap();
+    let bob = ["bob".to_string()];
+    for access in [Access::Read, Access::Write] {
+        sharing.share("docs", access).await.unwrap();
+        let revoked = match access {
+            Access::Read => sharing.alice.unshare_read_access("docs", &bob).await,
+            Access::Write => sharing.alice.unshare_write_access("docs", &bob).await,
+        };
+        revoked.unwrap();
+        let caps = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap();
+        let opens = peergos_fs::reconstruct_link_path(&caps[0], sharing.store.clone(), sharing.mutable.as_ref()).await;
+        assert_eq!(opens.ok().as_deref(), Some("/alice/docs"), "after stopping sharing it for {access:?}");
+    }
+}
+
+/// Deleting a file in a link, as Java's `FileWrapper.remove` does it, deletes the link from the
+/// link store, but not from the records of the other files in it. Making the links to
+/// something again mustn't bring it back.
+#[tokio::test]
+async fn revoking_doesnt_bring_back_a_deleted_link() {
+    let sharing = Sharing::new().await;
+    sharing.alice.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    let props = sharing.alice.create_secret_link_to(&["docs".to_string()], &[], "", None, None).await.unwrap();
+    let link = sharing.alice.secret_link_string(&props).unwrap();
+    let user = sharing.alice.user().unwrap();
+    let mirror = sharing.alice.get_mirror_bat().await.unwrap();
+    peergos_fs::delete_secret_link(&user.identity, &user.signer, props.label, mirror.as_ref(), &sharing.store, sharing.mutable.as_ref())
+        .await
+        .unwrap();
+
+    sharing.share("docs", peergos_fs::Access::Read).await.unwrap();
+    sharing.alice.unshare_read_access("docs", &["bob".to_string()]).await.unwrap();
+    let opened = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await;
+    assert!(opened.is_err(), "the link was brought back");
+}
+
+#[tokio::test]
+async fn link_to_folder_named_after_a_user() {
+    let sharing = Sharing::new().await;
+    sharing.alice.get_home().await.unwrap().mkdir("alice").await.unwrap();
+    let link = sharing.alice.create_secret_link("alice", false, "", None, None).await.unwrap();
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap();
+    let opens = peergos_fs::reconstruct_link_path(&caps[0], sharing.store.clone(), sharing.mutable.as_ref()).await.unwrap();
+    assert_eq!(opens, "/alice/alice", "the link is to something else");
+}
+
+/// A file moved out of a link's folder without keeping access is no longer in the link, which
+/// mustn't stop revoking access to the rest of it.
+#[tokio::test]
+async fn revoking_after_moving_a_linked_file_away() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    let docs = home.mkdir("docs").await.unwrap();
+    docs.upload("a.txt", b"alpha").await.unwrap();
+    docs.upload("b.txt", b"beta").await.unwrap();
+    let target = home.mkdir("target").await.unwrap();
+    let paths = ["docs/a.txt".to_string(), "docs/b.txt".to_string()];
+    let props = sharing.alice.create_secret_link_to(&paths, &[], "", None, None).await.unwrap();
+    let link = sharing.alice.secret_link_string(&props).unwrap();
+    docs.move_child("a.txt", &target, false).await.unwrap();
+
+    sharing.share("docs/b.txt", peergos_fs::Access::Read).await.unwrap();
+    sharing.alice.unshare_read_access("docs/b.txt", &["bob".to_string()]).await.unwrap();
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap();
+    assert_eq!(caps.len(), 1);
+    assert_eq!(peergos_fs::read_file(&caps[0], sharing.store.clone(), sharing.mutable.as_ref()).await.unwrap().1, b"beta");
+}
+
+/// Paths are compared with any doubled slashes taken out.
+#[tokio::test]
+async fn unsharing_for_viewing_keeps_editing_given_a_doubled_slash() {
+    use peergos_fs::Access;
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("docs").await.unwrap().mkdir("x").await.unwrap().mkdir("y").await.unwrap();
+    sharing.share("docs/x/y", Access::Write).await.unwrap();
+    sharing.share("docs/x/y", Access::Read).await.unwrap();
+
+    sharing.alice.unshare_read_access("docs//x/y", &["bob".to_string()]).await.unwrap();
+    assert!(sharing.bob_can_write("docs/x/y").await, "bob can't edit it any more");
+}
+
+/// A folder named after a user, such as Alice, mustn't be mistaken for their home folder.
+#[tokio::test]
+async fn sharing_folder_named_after_a_user() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("alice").await.unwrap();
+    sharing.alice.share_read_access("alice", "bob").await.unwrap();
+    assert!(sharing.bob_can_open("alice").await, "something else was shared");
+}
+
+/// The same for sending its shares again, which sharing it for editing does.
+#[tokio::test]
+async fn resharing_folder_named_after_a_user() {
+    use peergos_fs::Access;
+    let sharing = Sharing::new().await;
+    sharing.alice.get_home().await.unwrap().mkdir("alice").await.unwrap();
+    sharing.share("alice", Access::Read).await.unwrap();
+    sharing.share("alice", Access::Write).await.unwrap();
+    assert!(!sharing.bob_can_open("").await, "bob was given alice's home folder");
+}
+
+/// The same for taking something out of a link, which stops the link giving it.
+#[tokio::test]
+async fn unlinking_from_folder_named_after_a_user() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("alice").await.unwrap().upload("x.txt", b"inner").await.unwrap();
+    home.upload("x.txt", b"outer").await.unwrap();
+    let paths = ["alice/x.txt".to_string(), "x.txt".to_string()];
+    let props = sharing.alice.create_secret_link_to(&paths, &[], "", None, None).await.unwrap();
+    let link = sharing.alice.secret_link_string(&props).unwrap();
+    let before = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap();
+
+    sharing.alice.set_secret_link_members(&["x.txt".to_string()], &[], props).await.unwrap();
+    let taken_out = peergos_fs::read_file(&before[0], sharing.store.clone(), sharing.mutable.as_ref()).await;
+    assert!(taken_out.is_err(), "it can still be read");
+}
+
+/// The email bridge is given a link to the folder messages arrive in.
+#[tokio::test]
+async fn email_bridge_link_is_to_its_folder() {
+    let sharing = Sharing::new().await;
+    let email = peergos_fs::email::EmailClient::initialise(&sharing.alice).await.unwrap();
+    let link = email.connect_to_bridge(&sharing.alice).await.unwrap();
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap();
+    let opens = peergos_fs::reconstruct_link_path(&caps[0], sharing.store.clone(), sharing.mutable.as_ref()).await.unwrap();
+    assert_eq!(opens, "/alice/.apps/email/data/default/pending");
+    let user = sharing.alice.user().unwrap();
+    let pending = ".apps/email/data/default/pending";
+    let links = peergos_fs::get_links(user, pending, sharing.store.clone(), sharing.mutable.as_ref()).await.unwrap();
+    let members: Vec<_> = links.iter().flat_map(|l| l.members.iter().map(|m| m.path.as_str())).collect();
+    assert_eq!(members, ["/alice/.apps/email/data/default/pending"], "recorded somewhere else");
+}
+
+/// The same for making a link again, after something in it was deleted the way Java or an
+/// older version does it, which leaves its records.
+#[tokio::test]
+async fn relinking_after_a_deletion_that_leaves_records() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("alice").await.unwrap();
+    home.upload("b.txt", b"beta").await.unwrap();
+    let paths = ["alice".to_string(), "b.txt".to_string()];
+    let props = sharing.alice.create_secret_link_to(&paths, &[], "", None, None).await.unwrap();
+    let link = sharing.alice.secret_link_string(&props).unwrap();
+    peergos_fs::delete_child(home.capability(), "alice", home.signer().cloned(), None, sharing.store.clone(), sharing.mutable.as_ref())
+        .await
+        .unwrap();
+
+    sharing.share("b.txt", peergos_fs::Access::Read).await.unwrap();
+    // Java fails here too, as that record can't be found
+    let _ = sharing.alice.unshare_read_access("b.txt", &["bob".to_string()]).await;
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap_or_default();
+    for cap in caps {
+        let opens = peergos_fs::reconstruct_link_path(&cap, sharing.store.clone(), sharing.mutable.as_ref()).await;
+        assert_ne!(opens.ok().as_deref(), Some("/alice"), "the link gives alice's home folder");
+    }
+}
+
+/// Another device deletes a link, at each point in turn while access to what's in it is
+/// being revoked, which makes it again. It mustn't come back.
+#[tokio::test]
+async fn link_deleted_while_revoking_stays_deleted() {
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = PausingPoster::connect(&server);
+    sign_up("alice", "apw", &poster, &store, &mutable).await;
+    sign_up("bob", "bpw", &poster, &store, &mutable).await;
+    befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+    let alice = login("alice", "apw", &poster, &store, &mutable).await;
+    let (_, other_store, other_mutable) = server.connect();
+    let home = alice.get_home().await.unwrap();
+    let user = alice.user().unwrap();
+    let mirror = alice.get_mirror_bat().await.unwrap();
+    let bob = ["bob".to_string()];
+
+    for nth in 1..1000 {
+        let name = format!("docs-{nth}");
+        home.mkdir(&name).await.unwrap();
+        let props = alice.create_secret_link_to(std::slice::from_ref(&name), &[], "", None, None).await.unwrap();
+        let link = alice.secret_link_string(&props).unwrap();
+        alice.share_read_access(&name, "bob").await.unwrap();
+
+        connection.pause_at(nth);
+        let revoking = alice.unshare_read_access(&name, &bob);
+        tokio::pin!(revoking);
+        tokio::select! {
+            result = &mut revoking => return result.unwrap(),
+            _ = connection.paused.notified() => {}
+        }
+        peergos_fs::delete_secret_link(&user.identity, &user.signer, props.label, mirror.as_ref(), &other_store, other_mutable.as_ref())
+            .await
+            .unwrap();
+        connection.resumed.notify_one();
+        if revoking.await.is_err() {
+            alice.unshare_read_access(&name, &bob).await.unwrap_or_else(|e| panic!("deleted before pointer use {nth}, then trying again failed: {e}"));
+        }
+
+        let opened = peergos_fs::retrieve_secret_link_capabilities(&link, other_store.as_ref(), None).await;
+        assert!(opened.is_err(), "deleted before pointer use {nth}: the link was brought back");
+    }
+    panic!("it never finished");
+}

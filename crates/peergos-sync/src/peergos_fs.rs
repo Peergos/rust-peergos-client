@@ -188,7 +188,7 @@ impl SyncFilesystem for PeergosSyncFS {
             // and the new name in the same write
             peergos_fs::move_to_as(
                 &src_parent_cap, &src_name, &tgt_parent_cap, &tgt_name, true,
-                Some(signer), self.mirror_bat_id().as_ref(),
+                Some(signer.clone()), Some(signer), self.mirror_bat_id().as_ref(),
                 self.bstore(), &*self.bmutable(),
             ).await?;
 

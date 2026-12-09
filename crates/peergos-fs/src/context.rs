@@ -980,6 +980,13 @@ impl UserContext {
         removed.retain(|p| !paths.contains(p));
         removed.sort();
         removed.dedup();
+        // what it is now, as moving a member into its own writing space makes the link again
+        let mut props = props;
+        let current = self.current_link_value(props.label).await?;
+        if current.is_none() && (old.is_some() || props.existing.is_some()) {
+            return Err(Error::Protocol("This secret link has been deleted.".into()));
+        }
+        props.existing = current;
         let minted = self.mint_link(paths, writable, props).await?;
         let user = self.require_user()?;
         for gone in &removed {
@@ -1109,13 +1116,13 @@ impl UserContext {
         if !writable && self.is_public(path).await? {
             return Ok(HashMap::new());
         }
-        if self.get_by_path(path).await?.is_none() {
+        if self.get_in_home(path).await?.is_none() {
             return Ok(HashMap::new());
         }
         let user = self.require_user()?;
         let (parent_path, name) = split_home_path(path);
         let parent = self
-            .get_by_path(parent_path)
+            .get_in_home(parent_path)
             .await?
             .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
         let mb = user.mirror_bat_id();
@@ -1216,35 +1223,62 @@ impl UserContext {
         Ok(members)
     }
 
+    /// The file or folder at home-relative `path`, which, unlike with
+    /// [`get_by_path`](Self::get_by_path), can't be one of the roots with the same name.
+    async fn get_in_home(&self, path: &str) -> Result<Option<FileWrapper>> {
+        self.get_home().await?.get_by_path(path).await
+    }
+
+    /// The parent folder, and the name in it, of what's at home-relative `path`, which
+    /// mustn't be the home folder itself.
+    async fn parent_in_home<'p>(&self, path: &'p str) -> Result<(FileWrapper, &'p str, &'p str)> {
+        let (parent_path, name) = split_home_path(path);
+        if name.is_empty() {
+            return Err(Error::Protocol("You cannot share your home folder".into()));
+        }
+        let parent = self
+            .get_in_home(parent_path)
+            .await?
+            .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
+        Ok((parent, parent_path, name))
+    }
+
+    /// Grant `friend` read access to the file or directory at home-relative `path`
+    /// (`shareReadAccessWith`), in one commit.
+    pub async fn share_read_access(&self, path: &str, friend: &str) -> Result<()> {
+        let user = self.require_user()?;
+        let path = path.trim_matches('/');
+        let (parent, _, name) = self.parent_in_home(path).await?;
+        let file = parent.child(name).await?.ok_or_else(|| Error::Protocol(format!("no file at {path}")))?;
+        let net = self.buffer();
+        crate::share_read_access(user, path, file.capability(), friend, net.storage(), net.pointers().as_ref()).await?;
+        net.commit_atomically(&user.identity).await
+    }
+
     /// Grant `friend` write access to the file or directory at home-relative `path`
-    /// (`shareWriteAccessWith`). If the item has to move into a writing space of its
-    /// own, its capability changes, so every existing share and link to it is re-sent.
+    /// (`shareWriteAccessWith`), in one commit. If the item has to move into a writing
+    /// space of its own, its capability changes, so every existing share and link to it
+    /// is re-sent.
     pub async fn share_write_access(&self, path: &str, friend: &str) -> Result<()> {
         let user = self.require_user()?;
         let path = path.trim_matches('/');
-        let (parent_path, name) = match path.rsplit_once('/') {
-            Some((p, n)) => (p, n),
-            None => ("", path),
-        };
-        self.split_into_own_writing_space(path).await?;
-        let parent = self
-            .get_by_path(parent_path)
-            .await?
-            .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
-        crate::share_write_access(user, parent_path, parent.capability(), name, friend, self.store.clone(), self.mutable.as_ref()).await
+        self.parent_in_home(path).await?;
+        let (ctx, net) = self.buffered();
+        ctx.split_into_own_writing_space(path).await?;
+        let (parent, parent_path, name) = ctx.parent_in_home(path).await?;
+        crate::share_write_access(user, parent_path, parent.capability(), name, friend, ctx.store.clone(), ctx.mutable.as_ref()).await?;
+        net.commit_atomically(&user.identity).await
     }
 
     /// Revoke read access to the item at home-relative `path` from `users`, which
     /// may include group uids (`unShareReadAccessWith`).
     pub async fn unshare_read_access(&self, path: &str, users: &[String]) -> Result<()> {
         let user = self.require_user()?;
-        let (parent_path, name) = split_home_path(path);
-        let parent = self
-            .get_by_path(parent_path)
-            .await?
-            .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
-        let net = self.buffer();
-        crate::unshare_read_access(user, parent_path, parent.capability(), name, users, net.storage(), net.pointers().as_ref()).await?;
+        let (parent, parent_path, name) = self.parent_in_home(path).await?;
+        let (ctx, net) = self.buffered();
+        let (store, mutable) = (ctx.store.clone(), ctx.mutable.as_ref());
+        crate::unshare_read_access(user, parent_path, parent.capability(), name, users, store, mutable).await?;
+        ctx.remint_links_recursive(path).await?;
         net.commit_atomically(&user.identity).await
     }
 
@@ -1253,24 +1287,22 @@ impl UserContext {
     /// new writing space, which keeps any cap on the space the old one could use.
     pub async fn unshare_write_access(&self, path: &str, users: &[String]) -> Result<()> {
         let user = self.require_user()?;
-        let (parent_path, name) = split_home_path(path);
-        let parent = self
-            .get_by_path(parent_path)
-            .await?
-            .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
-        let old_writer = self
-            .get_by_path(path)
+        let (parent, parent_path, name) = self.parent_in_home(path).await?;
+        let old_writer = parent
+            .child(name)
             .await?
             .ok_or_else(|| Error::Protocol(format!("Specified un-shareWith path {path} does not exist")))?
             .capability()
             .writer
             .clone();
         let quotas = self.writer_quota_map().await.unwrap_or_default();
-        let net = self.buffer();
-        crate::unshare_write_access(user, parent_path, parent.capability(), name, users, net.storage(), net.pointers().as_ref()).await?;
+        let (ctx, net) = self.buffered();
+        let (store, mutable) = (ctx.store.clone(), ctx.mutable.as_ref());
+        crate::unshare_write_access(user, parent_path, parent.capability(), name, users, store, mutable).await?;
+        ctx.remint_links_recursive(path).await?;
         net.commit_atomically(&user.identity).await?;
         if let Some(quota) = quotas.get(&old_writer) {
-            if let Some(moved) = self.get_by_path(path).await? {
+            if let Some(moved) = self.get_in_home(path).await? {
                 crate::writer_quota::set_writer_quota(&user.signer, &moved.capability().writer, Some(*quota), self.poster.as_ref())
                     .await?;
                 // the old signer is only de-authorised, not emptied, so the server can't
@@ -1300,7 +1332,7 @@ impl UserContext {
                 .chain(state.links().iter().filter(|(_, ls)| ls.iter().any(|l| l.writable)).map(|(n, _)| n));
             for name in names {
                 let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
-                if let Some(f) = self.get_by_path(&path).await? {
+                if let Some(f) = self.get_in_home(&path).await? {
                     if let Ok(s) = crate::recover_signer(f.capability(), self.store.clone(), self.mutable.as_ref()).await {
                         if !signers.iter().any(|x| x.public_key_hash == s.public_key_hash) {
                             signers.push(s);
@@ -1332,14 +1364,7 @@ impl UserContext {
     }
 
     async fn split_and_reshare(&self, path: &str) -> Result<AbsoluteCapability> {
-        let (parent_path, name) = match path.rsplit_once('/') {
-            Some((p, n)) => (p, n),
-            None => ("", path),
-        };
-        let parent = self
-            .get_by_path(parent_path)
-            .await?
-            .ok_or_else(|| Error::Protocol(format!("no parent directory for {path}")))?;
+        let (parent, _, name) = self.parent_in_home(path).await?;
         let parent_cap = parent.capability().clone();
         let target = parent
             .child(name)
@@ -1366,6 +1391,14 @@ impl UserContext {
     /// Write a link's payload for `paths` under its existing label and password, and
     /// record it under every member. Writable members must already be in their own
     /// writing space.
+    /// The value of the link `label` where links are kept, unless it's been deleted.
+    async fn current_link_value(&self, label: i64) -> Result<Option<Vec<u8>>> {
+        let user = self.require_user()?;
+        let mirror = self.get_mirror_bat().await?;
+        let value = crate::secret_link_value(&user.identity, label, mirror.as_ref(), &self.store, self.mutable.as_ref()).await?;
+        Ok(value.map(|cid| cid.to_bytes()))
+    }
+
     async fn mint_link(
         &self,
         paths: &[String],
@@ -1376,10 +1409,7 @@ impl UserContext {
         let mut caps = Vec::with_capacity(paths.len());
         let mut members = Vec::with_capacity(paths.len());
         for path in paths {
-            let file = self
-                .get_by_path(path)
-                .await?
-                .ok_or_else(|| Error::Protocol(format!("Couldn't retrieve {path}")))?;
+            let file = self.get_in_home(path).await?.ok_or_else(|| Error::Protocol(format!("Couldn't retrieve {path}")))?;
             let is_writable = writable.contains(path);
             let cap = if is_writable {
                 let cap = file.capability().clone();
@@ -1402,9 +1432,11 @@ impl UserContext {
         }
         let mirror = self.get_mirror_bat().await?;
         let link = props.to_link(&user.identity);
+        let existing = props.existing.as_deref().map(peergos_multiformats::Cid::cast).transpose()?;
         let target = crate::put_secret_link(
             &caps,
             &link,
+            existing.as_ref(),
             &props.user_password,
             props.expiry_epoch_secs,
             props.max_retrievals,
@@ -1707,10 +1739,10 @@ impl UserContext {
             let left = if elsewhere.is_empty() { Vec::new() } else { self.link_members(&link).await? };
             if left.is_empty() {
                 self.forget_secret_link(link.label, &elsewhere).await?;
-            } else {
+            } else if let Some(current) = self.current_link_value(link.label).await? {
                 let paths: Vec<String> = left.iter().map(|m| m.path.clone()).collect();
                 let writable = left.into_iter().filter(|m| m.writable).map(|m| m.path).collect();
-                self.mint_link(&paths, &writable, link).await?;
+                self.mint_link(&paths, &writable, crate::LinkProperties { existing: Some(current), ..link }).await?;
             }
         }
         crate::social::clear_shared_with(user, path, self.store.clone(), self.mutable.as_ref()).await
@@ -1721,12 +1753,23 @@ impl UserContext {
     /// they point at the new ones (`reSendAllSharesAndLinksRecursive`). A link is sent
     /// once, however many of its members are below.
     pub(crate) async fn reshare_all_shares_and_links_recursive(&self, path: &str) -> Result<()> {
+        self.resend_recursive(path, true).await
+    }
+
+    /// Make every recorded link to `path`, or to anything below it, again, after their keys
+    /// changed.
+    async fn remint_links_recursive(&self, path: &str) -> Result<()> {
+        self.resend_recursive(path, false).await
+    }
+
+    async fn resend_recursive(&self, path: &str, shares: bool) -> Result<()> {
         let user = self.require_user()?;
         let trimmed = path.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/");
         let prefix = format!("{trimmed}/");
         let mut targets: Vec<String> = Vec::new();
         for (dir, state) in crate::get_all_shares(user, self.store.clone(), self.mutable.as_ref()).await? {
-            let names = state.read_shares().keys().chain(state.write_shares().keys()).chain(state.links().keys());
+            let shared = state.read_shares().keys().chain(state.write_shares().keys()).filter(|_| shares);
+            let names = shared.chain(state.links().keys());
             for name in names {
                 let full = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
                 if (full == trimmed || full.starts_with(&prefix) || trimmed.is_empty()) && !targets.contains(&full) {
@@ -1737,10 +1780,14 @@ impl UserContext {
         let mut sent = std::collections::HashSet::new();
         for t in targets {
             // a record can outlive what it was for
-            if self.get_by_path(&t).await?.is_none() {
+            if self.get_in_home(&t).await?.is_none() {
                 continue;
             }
-            self.reshare_with(&t, &mut sent).await?;
+            if shares {
+                self.reshare_with(&t, &mut sent).await?;
+            } else {
+                self.remint_links(&t, &mut sent).await?;
+            }
         }
         Ok(())
     }
@@ -1748,34 +1795,35 @@ impl UserContext {
     async fn reshare_with(&self, path: &str, sent_links: &mut std::collections::HashSet<i64>) -> Result<()> {
         let user = self.require_user()?;
         let new_cap = self
-            .get_by_path(path)
+            .get_in_home(path)
             .await?
             .ok_or_else(|| Error::Protocol(format!("no file at {path} after rotation")))?
             .capability()
             .clone();
-        let trimmed = path.trim_matches('/');
-        let (parent_path, name) = match trimmed.rsplit_once('/') {
-            Some((p, n)) => (p, n),
-            None => ("", trimmed),
-        };
-        let parent_cap = self
-            .get_by_path(parent_path)
-            .await?
-            .ok_or_else(|| Error::Protocol(format!("no parent for {path}")))?
-            .capability()
-            .clone();
+        let (parent, parent_path, name) = self.parent_in_home(path).await?;
+        let parent_cap = parent.capability().clone();
         for u in crate::get_shared_with(user, path, crate::Access::Read, self.store.clone(), self.mutable.as_ref()).await? {
             crate::share_read_access(user, path, &new_cap, &u, self.store.clone(), self.mutable.as_ref()).await?;
         }
         for u in crate::get_shared_with(user, path, crate::Access::Write, self.store.clone(), self.mutable.as_ref()).await? {
             crate::share_write_access(user, parent_path, &parent_cap, name, &u, self.store.clone(), self.mutable.as_ref()).await?;
         }
+        self.remint_links(path, sent_links).await
+    }
+
+    async fn remint_links(&self, path: &str, sent_links: &mut std::collections::HashSet<i64>) -> Result<()> {
+        let user = self.require_user()?;
+        let trimmed = path.trim_matches('/');
         // Re-sign each link keeping whatever membership it already has, so re-minting
         // one item of a multi-item link does not drop the others.
-        for lp in crate::get_links(user, path, self.store.clone(), self.mutable.as_ref()).await? {
+        for mut lp in crate::get_links(user, path, self.store.clone(), self.mutable.as_ref()).await? {
             if !sent_links.insert(lp.label) {
                 continue;
             }
+            // as the record goes out of date whenever the link is written (`updateSecretLinkAgain`),
+            // and a deleted link can leave records, as Java's `FileWrapper.remove` does
+            let Some(current) = self.current_link_value(lp.label).await? else { continue };
+            lp.existing = Some(current);
             let (paths, writable): (Vec<String>, std::collections::HashSet<String>) = if lp.members.is_empty() {
                 let p = trimmed.to_string();
                 let w = if lp.writable { [p.clone()].into_iter().collect() } else { Default::default() };

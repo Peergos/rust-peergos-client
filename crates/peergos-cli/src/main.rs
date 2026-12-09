@@ -511,14 +511,16 @@ impl Shell {
         let remote_arg = args.first().ok_or("usage: share_read <remote-path> <user>")?;
         let target = args.get(1).ok_or("usage: share_read <remote-path> <user>")?;
         let remote = self.resolve_remote(remote_arg);
-        let node = self.ctx.get_by_path(&remote).await?.ok_or_else(|| format!("no such path: {remote}"))?;
+        if self.ctx.get_by_path(&remote).await?.is_none() {
+            return Err(format!("no such path: {remote}").into());
+        }
         let user = self.ctx.user().ok_or("not signed in")?;
         let followers = peergos_fs::get_follower_names(user, self.ctx.store(), self.ctx.mutable().as_ref()).await?;
         if !followers.contains(target) {
             return Ok(format!("Not shared: '{target}' is not following you"));
         }
         let rel = self.home_relative(&remote)?;
-        peergos_fs::share_read_access(user, &rel, node.capability(), target, self.ctx.store(), self.ctx.mutable().as_ref()).await?;
+        self.ctx.share_read_access(&rel, target).await?;
         Ok(format!("Shared read-access to '{remote}' with {target}"))
     }
 
@@ -682,16 +684,34 @@ impl Shell {
 
     /// A remote absolute path (`/username/a/b`) as a home-relative path (`a/b`).
     fn home_relative(&self, path: &str) -> Result<String, BoxErr> {
-        let prefix = format!("/{}", self.username);
-        let rel = path.strip_prefix(&prefix).unwrap_or(path).trim_start_matches('/');
-        if rel.is_empty() {
-            return Err("path resolves to the home root".into());
-        }
-        Ok(rel.to_string())
+        home_relative(&self.username, path)
     }
 }
 
 // ---- free helpers ----------------------------------------------------------
+
+/// A remote absolute path (`/username/a/b`) as a home-relative path (`a/b`).
+fn home_relative(username: &str, path: &str) -> Result<String, BoxErr> {
+    let rest = path.strip_prefix(&format!("/{username}")).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    let rel = rest.ok_or_else(|| format!("{path} isn't in your home folder"))?.trim_start_matches('/');
+    if rel.is_empty() {
+        return Err("path resolves to the home root".into());
+    }
+    Ok(rel.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_relative_is_only_for_own_files() {
+        assert_eq!(home_relative("alice", "/alice/docs").unwrap(), "docs");
+        assert!(home_relative("alice", "/alice").is_err());
+        assert!(home_relative("alice", "/alicex/docs").is_err(), "another user's file");
+        assert!(home_relative("alice", "/bob/docs").is_err(), "a friend's file");
+    }
+}
 
 /// Collapse `.`/`..` segments in an absolute remote path.
 fn normalize_remote(path: &str) -> String {

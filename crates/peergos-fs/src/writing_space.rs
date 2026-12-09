@@ -375,6 +375,7 @@ pub(crate) async fn move_across_writing_spaces(
     target_node: &CryptreeNode,
     new_name: &str,
     entry_signer: Option<SigningPrivateKeyAndPublicHash>,
+    target_signer: Option<SigningPrivateKeyAndPublicHash>,
     mirror_bat: Option<&BatId>,
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
@@ -384,7 +385,7 @@ pub(crate) async fn move_across_writing_spaces(
     let to = recover_signer(target_dir, store.clone(), mutable)
         .await
         .ok()
-        .or_else(|| entry_signer.clone().filter(|s| s.public_key_hash == target_dir.writer))
+        .or_else(|| target_signer.filter(|s| s.public_key_hash == target_dir.writer))
         .ok_or_else(|| Error::Protocol("no writer signer for target".into()))?;
 
     let old_champ = open_writer_champ(&child.cap, store.clone(), mutable).await?;
