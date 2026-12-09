@@ -51,7 +51,7 @@ pub use social::{
     get_links, get_or_create_groups, get_pending_outgoing, get_public_keys, get_shared_with, get_unfollowed,
     group_uid, is_built_in_group_name, process_follow_requests, reconcile_groups, remove_group_member,
     remove_members_from_group, rename_group, revoke_follower, unblock, unfollow, unshare_items_in_sharing_folder,
-    load_read_access_sharing_links, load_write_access_sharing_links, move_file,
+    load_read_access_sharing_links, load_write_access_sharing_links,
     process_follow_reply, read_shared_capabilities, read_write_shared_capabilities, record_link,
     reject_follow_request, remove_link, send_follow_request, share_read_access, share_read_with_group, share_write_access,
     share_write_with_group, unshare_read_access, unshare_write_access, Access, CapabilitiesFromUser,
@@ -1067,6 +1067,8 @@ async fn begin_dir_write(
     let signer = own_signer
         .or(entry_signer)
         .ok_or_else(|| Error::Protocol("no writer available; supply the entry-point signer".into()))?;
+    // here, as some writes commit without `commit_dir_write`
+    ensure_signs_for(&signer, &dir_cap.writer)?;
     let dir_parent_key = dir_node.base_block(&dir_cap.r_base_key)?.parent_or_data;
     let tid = store.start_transaction(&dir_cap.owner).await?;
     Ok(DirWriteContext {
@@ -2959,19 +2961,19 @@ async fn pick_unique_copy_name(
     }
 }
 
-/// Copy `name` from `source_parent_cap` into `target_dir_cap` (`FileWrapper.copyTo`):
+/// Copy `name` from `source_parent_cap` into the folder `to` (`FileWrapper.copyTo`):
 /// the file/dir is re-encrypted under fresh keys in the target, keeping the
 /// original in place. A clashing name gets a unique "(copy)" suffix. Returns the
 /// new capability.
 pub async fn copy_to(
     source_parent_cap: &AbsoluteCapability,
     name: &str,
-    target_dir_cap: &AbsoluteCapability,
-    entry_signer: Option<SigningPrivateKeyAndPublicHash>,
+    to: Folder<'_>,
     mirror_bat: Option<&BatId>,
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<AbsoluteCapability> {
+    let (target_dir_cap, target_signer) = (to.cap, to.signer.cloned());
     if !target_dir_cap.is_writable() {
         return Err(Error::Protocol("copy requires write access to the target".into()));
     }
@@ -2985,7 +2987,7 @@ pub async fn copy_to(
         .find(|e| e.name == name)
         .ok_or_else(|| Error::Protocol(format!("no such child: {name}")))?;
     let unique = pick_unique_copy_name(target_dir_cap, name, store.clone(), mutable).await?;
-    copy_into(target_dir_cap, &child, &unique, entry_signer, mirror_bat, store, mutable).await
+    copy_into(target_dir_cap, &child, &unique, target_signer, mirror_bat, store, mutable).await
 }
 
 /// Is `candidate` the same as, or a descendant of, the subtree rooted at `root`?
@@ -3013,7 +3015,7 @@ fn is_within_subtree<'a>(
     })
 }
 
-/// Move `name` from `source_parent_cap` into `target_dir_cap`. Faithful port of
+/// Move `name` from the folder `from` into `to`. Faithful port of
 /// `FileWrapper.moveTo`, with the same optimisation:
 ///
 /// - **Fast path** (target and source share a writer): only metadata moves — the
@@ -3033,37 +3035,40 @@ fn is_within_subtree<'a>(
 /// both directories, or neither. To make them one, pass the storage and pointers of a
 /// [`BufferedNetwork`], then call [`BufferedNetwork::commit_atomically`], as
 /// [`FileWrapper::move_child`] does.
-#[allow(clippy::too_many_arguments)]
 pub async fn move_to(
-    source_parent_cap: &AbsoluteCapability,
+    from: Folder<'_>,
     name: &str,
-    target_dir_cap: &AbsoluteCapability,
+    to: Folder<'_>,
     keep_access: bool,
-    entry_signer: Option<SigningPrivateKeyAndPublicHash>,
     mirror_bat: Option<&BatId>,
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<AbsoluteCapability> {
-    move_to_as(source_parent_cap, name, target_dir_cap, name, keep_access, entry_signer.clone(), entry_signer, mirror_bat, store, mutable)
-        .await
+    move_to_as(from, name, to, name, keep_access, mirror_bat, store, mutable).await
 }
 
-/// [`move_to`], taking `new_name` in the target in the same write. `entry_signer` signs
-/// writes to the source, and `target_signer` to the target, where they aren't the top of a
-/// writing space: each is the signer it was found with, as [`FileWrapper::signer`].
+/// A folder to write to, and the signer it was found with, as [`FileWrapper::signer`]. That's
+/// needed unless it's the top of a writing space, which has its own.
+#[derive(Clone, Copy)]
+pub struct Folder<'a> {
+    pub cap: &'a AbsoluteCapability,
+    pub signer: Option<&'a SigningPrivateKeyAndPublicHash>,
+}
+
+/// [`move_to`], taking `new_name` in the target in the same write.
 #[allow(clippy::too_many_arguments)]
 pub async fn move_to_as(
-    source_parent_cap: &AbsoluteCapability,
+    from: Folder<'_>,
     name: &str,
-    target_dir_cap: &AbsoluteCapability,
+    to: Folder<'_>,
     new_name: &str,
     keep_access: bool,
-    entry_signer: Option<SigningPrivateKeyAndPublicHash>,
-    target_signer: Option<SigningPrivateKeyAndPublicHash>,
     mirror_bat: Option<&BatId>,
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<AbsoluteCapability> {
+    let (source_parent_cap, entry_signer) = (from.cap, from.signer.cloned());
+    let (target_dir_cap, target_signer) = (to.cap, to.signer.cloned());
     if !is_legal_name(new_name) {
         return Err(Error::Protocol(format!("Illegal file name: {new_name}")));
     }
@@ -3095,15 +3100,29 @@ pub async fn move_to_as(
     let paused = mutable.pause_commits();
     // Fast path only when keeping access AND the target shares the source's writer.
     if keep_access && target_dir_cap.writer == source_parent_cap.writer {
-        move_fast_path(source_parent_cap, target_dir_cap, &target_node, &child, name, new_name, entry_signer, mirror_bat, store, mutable)
+        // both are in one writing space, so either's signer is for it, or the top's own
+        let mut signer = entry_signer.or(target_signer);
+        for folder in [source_parent_cap, target_dir_cap] {
+            if signer.is_none() {
+                signer = recover_signer(folder, store.clone(), mutable).await.ok();
+            }
+        }
+        move_fast_path(source_parent_cap, target_dir_cap, &target_node, &child, name, new_name, signer, mirror_bat, store.clone(), mutable)
             .await?;
+        if new_name != name {
+            rename_if_link(&child.cap, new_name, &store, mutable).await?;
+        }
         Ok(child.cap)
     } else if keep_access && child.cap.writer == source_parent_cap.writer && target_dir_cap.owner == source_parent_cap.owner {
-        writing_space::move_across_writing_spaces(
-            source_parent_cap, &child, name, target_dir_cap, &target_node, new_name, entry_signer, target_signer, mirror_bat, store,
-            mutable,
+        let moved = writing_space::move_across_writing_spaces(
+            source_parent_cap, &child, name, target_dir_cap, &target_node, new_name, entry_signer, target_signer, mirror_bat,
+            store.clone(), mutable,
         )
-        .await
+        .await?;
+        if new_name != name {
+            rename_if_link(&moved, new_name, &store, mutable).await?;
+        }
+        Ok(moved)
     } else if !keep_access && target_dir_cap.owner == source_parent_cap.owner {
         rotate::move_rotating_keys(
             source_parent_cap, &child, name, target_dir_cap, &target_node, new_name, entry_signer, target_signer, mirror_bat, &store,
@@ -3296,29 +3315,9 @@ pub async fn delete_child(
     // nesting: collect them, null their pointers deepest-FIRST (a writer must be
     // nulled while its owner still authorises it — like Java's leaf-to-root delete),
     // and deauthorise the first-level ones from this directory's writer afterwards.
-    let child_cap = list_directory(dir_cap, store.clone(), mutable)
-        .await?
-        .into_iter()
-        .find(|e| e.name == name)
-        .map(|e| e.cap);
-    let (mut to_null, first_level) = match &child_cap {
-        Some(cc) => {
-            let mut to_null = Vec::new();
-            let mut first_level = Vec::new();
-            collect_own_writer_targets(cc, true, &mut to_null, &mut first_level, &store, mutable).await?;
-            (to_null, first_level)
-        }
-        None => (Vec::new(), Vec::new()),
-    };
     let deauth_signer = entry_signer.clone();
-    // Discovery is parent-before-child (pre-order); reverse so descendants are
-    // nulled before their owning writer.
-    to_null.reverse();
-    for target in &to_null {
-        let target_signer = recover_signer(target, store.clone(), mutable).await?;
-        delete_writer_subspace(&dir_cap.owner, &target_signer, &store, mutable).await?;
-    }
-
+    // which checks its signer, so before anything is deleted; emptying the writers below doesn't
+    // change this one
     let mut ctx = begin_dir_write(dir_cap, entry_signer, mirror_bat, &store, mutable).await?;
 
     // Walk the directory chunk chain, collecting each chunk's children.
@@ -3353,21 +3352,35 @@ pub async fn delete_child(
         cursor = next;
     }
 
-    // Find the named child and its location, removing its link from its chunk.
-    let mut removed: Option<ChunkLoc> = None;
+    // Find the named child and its location, removing its link from its chunk. It's found in the
+    // version that's saved, so what's emptied below is what's removed, even if another device
+    // has renamed it and reused its name.
+    let mut removed: Option<(ChunkLoc, AbsoluteCapability)> = None;
     for chunk in &mut dir_chunks {
         if let Some(pos) = chunk.children.iter().position(|c| c.name == name) {
             let child = chunk.children.remove(pos);
-            removed = Some(ChunkLoc {
+            let loc = ChunkLoc {
                 map_key: child.cap.map_key.clone(),
                 bat: child.cap.bat.clone(),
                 r_base_key: child.cap.r_base_key.clone(),
-            });
+            };
+            removed = Some((loc, child.cap.to_absolute(dir_cap)?));
             chunk.modified = true;
             break;
         }
     }
-    let removed = removed.ok_or_else(|| Error::Protocol(format!("no such child: {name}")))?;
+    let (removed, child_cap) = removed.ok_or_else(|| Error::Protocol(format!("no such child: {name}")))?;
+
+    let mut to_null = Vec::new();
+    let mut first_level = Vec::new();
+    collect_own_writer_targets(&child_cap, true, &mut to_null, &mut first_level, &store, mutable).await?;
+    // Discovery is parent-before-child (pre-order); reverse so descendants are
+    // nulled before their owning writer.
+    to_null.reverse();
+    for target in &to_null {
+        let target_signer = recover_signer(target, store.clone(), mutable).await?;
+        delete_writer_subspace(&dir_cap.owner, &target_signer, &store, mutable).await?;
+    }
 
     // Re-commit each modified directory chunk (champ CAS-update).
     for chunk in &dir_chunks {
@@ -3513,7 +3526,6 @@ async fn commit_dir_write(
     store: &Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<()> {
-    ensure_signs_for(&ctx.signer, &dir_cap.writer)?;
     let new_tree_root = ctx.champ.root_hash().clone();
     let new_wd = writer_data_with_tree(&ctx.wd_cbor, &new_tree_root)?;
     let new_wd_cid =
@@ -3671,18 +3683,43 @@ pub async fn rename_child(
 
     // 3. If it's a link, whoever can open what it links to would still see the old name.
     if props.is_link {
-        let target = list_directory(&child.to_absolute(dir_cap)?, store.clone(), mutable)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Protocol("link node has no target".into()))?
-            .cap;
-        let signer = recover_signer(&target, store.clone(), mutable).await?;
-        let (node, mut props) = retrieve_file_metadata(&target, store.clone(), mutable).await?;
-        props.name = new_name.to_string();
-        reupload_node(&target, &node.update_properties(&target.r_base_key, props)?, &signer, &store, mutable).await?;
+        rename_link_target(&child.to_absolute(dir_cap)?, new_name, &store, mutable).await?;
     }
     Ok(())
+}
+
+/// If `cap` is a link node, also rename what it links to, which keeps its keys when moved, as
+/// Java's `moveTo` does.
+async fn rename_if_link(
+    cap: &AbsoluteCapability,
+    new_name: &str,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<()> {
+    if retrieve_file_metadata(cap, store.clone(), mutable).await?.1.is_link {
+        rename_link_target(cap, new_name, store, mutable).await?;
+    }
+    Ok(())
+}
+
+/// Rename what the link node `link` links to, in its own writing space, where whoever can open
+/// it sees it.
+async fn rename_link_target(
+    link: &AbsoluteCapability,
+    new_name: &str,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<()> {
+    let target = list_directory(link, store.clone(), mutable)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Protocol("link node has no target".into()))?
+        .cap;
+    let signer = recover_signer(&target, store.clone(), mutable).await?;
+    let (node, mut props) = retrieve_file_metadata(&target, store.clone(), mutable).await?;
+    props.name = new_name.to_string();
+    reupload_node(&target, &node.update_properties(&target.r_base_key, props)?, &signer, store, mutable).await
 }
 
 // ---------------------------------------------------------------------------

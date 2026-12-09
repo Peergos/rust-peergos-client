@@ -36,6 +36,15 @@ fn split_home_path(path: &str) -> (&str, &str) {
 /// A writer that was replaced, the one that replaced it, and its quota.
 type MovedQuota = (PublicKeyHash, PublicKeyHash, i64);
 
+/// A link made again: the value it was made from, and the one it was made with.
+struct Remint {
+    from: peergos_multiformats::Cid,
+    to: peergos_multiformats::Cid,
+}
+
+/// The links an operation made again, by label, or `None` for those that had been deleted.
+type Remade = HashMap<i64, Option<Remint>>;
+
 /// A link can hold this many items; the real limit is that the serialised link fits
 /// in one block, which [`crate::put_secret_link`] enforces.
 pub const MAX_LINK_MEMBERS: usize = 100;
@@ -408,7 +417,7 @@ impl UserContext {
                 }
             }
         }
-        let mut sent = std::collections::HashSet::new();
+        let mut sent = Remade::new();
         for t in targets {
             if let Err(e) = self.reshare_with(&t, &mut sent).await {
                 log::warn!("Couldn't send the shares of {t} again after moving to hybrid writers: {e}");
@@ -894,7 +903,7 @@ impl UserContext {
         let user = self.require_user()?;
         let link = crate::SecretLink::create(user.identity.clone())?;
         let props = crate::LinkProperties::build(&link, user_password, max_retrievals, expiry_epoch_secs, Vec::new());
-        self.set_secret_link_members(paths, writable_paths, props).await
+        self.write_link_members(paths, writable_paths, props, true).await
     }
 
     /// The shareable string for a link (`getLinkString`).
@@ -915,6 +924,17 @@ impl UserContext {
         writable_paths: &[String],
         props: crate::LinkProperties,
     ) -> Result<crate::LinkProperties> {
+        self.write_link_members(paths, writable_paths, props, false).await
+    }
+
+    /// [`set_secret_link_members`](Self::set_secret_link_members), or making the link if `new`.
+    async fn write_link_members(
+        &self,
+        paths: &[String],
+        writable_paths: &[String],
+        props: crate::LinkProperties,
+        new: bool,
+    ) -> Result<crate::LinkProperties> {
         if paths.is_empty() {
             return Err(Error::Protocol("A secret link must contain at least one item!".into()));
         }
@@ -924,9 +944,19 @@ impl UserContext {
                 paths.len()
             )));
         }
-        let paths: Vec<String> = paths.iter().map(|p| p.trim_matches('/').to_string()).collect();
+        let paths: Vec<String> = paths.iter().map(|p| self.home_path(p)).collect::<Result<_>>()?;
         let writable: std::collections::HashSet<String> =
-            writable_paths.iter().map(|p| p.trim_matches('/').to_string()).collect();
+            writable_paths.iter().map(|p| self.home_path(p)).collect::<Result<_>>()?;
+        // The link is written expecting the value it's given, as in Java, rather than losing a
+        // change made elsewhere since. Checked here too, before anything is moved
+        let current = self.current_link_value(props.label).await?;
+        // and only a new one may be missing, or editing one deleted elsewhere would make it again
+        if current.is_none() && !new {
+            return Err(Error::Protocol("This secret link has been deleted.".into()));
+        }
+        if current != props.existing {
+            return Err(Error::Protocol("This secret link has been changed somewhere else. Reload it and try again.".into()));
+        }
         if paths.iter().any(|p| writable.contains(p)) {
             // an interrupted grant leaves an owned writer with no pointer, so clear any
             // before adding another; once for the batch, not once per member
@@ -934,8 +964,15 @@ impl UserContext {
                 log::warn!("Couldn't remove orphaned writers: {e}");
             }
         }
+        let mut props = props;
         for path in paths.iter().filter(|p| writable.contains(*p)) {
-            self.split_into_own_writing_space(path).await?;
+            // which can make this link again, from what it then was
+            let remade = self.split_into_own_writing_space(path).await?;
+            if let Some(Some(remint)) = remade.get(&props.label) {
+                if props.existing.as_ref() == Some(&remint.from) {
+                    props.existing = Some(remint.to.clone());
+                }
+            }
         }
         let Some(_paused) = self.mutable.pause_commits() else {
             // not buffered yet
@@ -980,13 +1017,6 @@ impl UserContext {
         removed.retain(|p| !paths.contains(p));
         removed.sort();
         removed.dedup();
-        // what it is now, as moving a member into its own writing space makes the link again
-        let mut props = props;
-        let current = self.current_link_value(props.label).await?;
-        if current.is_none() && (old.is_some() || props.existing.is_some()) {
-            return Err(Error::Protocol("This secret link has been deleted.".into()));
-        }
-        props.existing = current;
         let minted = self.mint_link(paths, writable, props).await?;
         let user = self.require_user()?;
         for gone in &removed {
@@ -1159,7 +1189,7 @@ impl UserContext {
         path: &str,
         writable: bool,
     ) -> Result<crate::LinkProperties> {
-        let path = path.trim_matches('/').to_string();
+        let path = self.home_path(path)?;
         if path.is_empty() {
             return Err(Error::Protocol("No file given to add to this link.".into()));
         }
@@ -1247,12 +1277,24 @@ impl UserContext {
     /// (`shareReadAccessWith`), in one commit.
     pub async fn share_read_access(&self, path: &str, friend: &str) -> Result<()> {
         let user = self.require_user()?;
-        let path = path.trim_matches('/');
+        let path = &self.home_path(path)?;
+        let (ctx, net) = self.buffered();
+        let cap = ctx.cap_in_home(path).await?;
+        // Its keys mustn't change before it's saved. Java looks it up in the version it saves
+        // on; here, the save fails if they change after this
+        ctx.mutable.rely_on(&cap.writer, &cap.map_key);
+        crate::share_read_access(user, path, &cap, friend, ctx.store.clone(), ctx.mutable.as_ref()).await?;
+        // and this is the version it saves on
+        if ctx.cap_in_home(path).await? != cap {
+            return Err(Error::Protocol(format!("{path} was changed somewhere else while it was being shared. Try again.")));
+        }
+        net.commit_atomically(&user.identity).await
+    }
+
+    async fn cap_in_home(&self, path: &str) -> Result<AbsoluteCapability> {
         let (parent, _, name) = self.parent_in_home(path).await?;
         let file = parent.child(name).await?.ok_or_else(|| Error::Protocol(format!("no file at {path}")))?;
-        let net = self.buffer();
-        crate::share_read_access(user, path, file.capability(), friend, net.storage(), net.pointers().as_ref()).await?;
-        net.commit_atomically(&user.identity).await
+        Ok(file.capability().clone())
     }
 
     /// Grant `friend` write access to the file or directory at home-relative `path`
@@ -1261,7 +1303,7 @@ impl UserContext {
     /// is re-sent.
     pub async fn share_write_access(&self, path: &str, friend: &str) -> Result<()> {
         let user = self.require_user()?;
-        let path = path.trim_matches('/');
+        let path = &self.home_path(path)?;
         self.parent_in_home(path).await?;
         let (ctx, net) = self.buffered();
         ctx.split_into_own_writing_space(path).await?;
@@ -1274,6 +1316,7 @@ impl UserContext {
     /// may include group uids (`unShareReadAccessWith`).
     pub async fn unshare_read_access(&self, path: &str, users: &[String]) -> Result<()> {
         let user = self.require_user()?;
+        let path = &self.home_path(path)?;
         let (parent, parent_path, name) = self.parent_in_home(path).await?;
         let (ctx, net) = self.buffered();
         let (store, mutable) = (ctx.store.clone(), ctx.mutable.as_ref());
@@ -1287,6 +1330,7 @@ impl UserContext {
     /// new writing space, which keeps any cap on the space the old one could use.
     pub async fn unshare_write_access(&self, path: &str, users: &[String]) -> Result<()> {
         let user = self.require_user()?;
+        let path = &self.home_path(path)?;
         let (parent, parent_path, name) = self.parent_in_home(path).await?;
         let old_writer = parent
             .child(name)
@@ -1351,19 +1395,19 @@ impl UserContext {
 
     /// Ensure the item at `path` is in its own writing space, so a writable link or
     /// share can be granted to it. If it moves, so does everything in it, so every
-    /// existing share and link to any of it is re-sent.
-    async fn split_into_own_writing_space(&self, path: &str) -> Result<AbsoluteCapability> {
+    /// existing share and link to any of it is re-sent. Returns the links it made again.
+    async fn split_into_own_writing_space(&self, path: &str) -> Result<Remade> {
         let Some(_paused) = self.mutable.pause_commits() else {
             // not buffered yet
             let (ctx, net) = self.buffered();
-            let writable_cap = ctx.split_and_reshare(path).await?;
+            let remade = ctx.split_and_reshare(path).await?;
             net.commit_atomically(&self.require_user()?.identity).await?;
-            return Ok(writable_cap);
+            return Ok(remade);
         };
         self.split_and_reshare(path).await
     }
 
-    async fn split_and_reshare(&self, path: &str) -> Result<AbsoluteCapability> {
+    async fn split_and_reshare(&self, path: &str) -> Result<Remade> {
         let (parent, _, name) = self.parent_in_home(path).await?;
         let parent_cap = parent.capability().clone();
         let target = parent
@@ -1382,23 +1426,22 @@ impl UserContext {
                 "a writable secret link's target must be in a different writing space to its parent".into(),
             ));
         }
-        if writable_cap.writer != before {
-            self.reshare_all_shares_and_links_recursive(path).await?;
+        if writable_cap.writer == before {
+            return Ok(Remade::new());
         }
-        Ok(writable_cap)
+        self.resend_recursive(path, true).await
+    }
+
+    /// The value of the link `label` where links are kept, unless it's been deleted.
+    async fn current_link_value(&self, label: i64) -> Result<Option<peergos_multiformats::Cid>> {
+        let user = self.require_user()?;
+        let mirror = self.get_mirror_bat().await?;
+        crate::secret_link_value(&user.identity, label, mirror.as_ref(), &self.store, self.mutable.as_ref()).await
     }
 
     /// Write a link's payload for `paths` under its existing label and password, and
     /// record it under every member. Writable members must already be in their own
-    /// writing space.
-    /// The value of the link `label` where links are kept, unless it's been deleted.
-    async fn current_link_value(&self, label: i64) -> Result<Option<Vec<u8>>> {
-        let user = self.require_user()?;
-        let mirror = self.get_mirror_bat().await?;
-        let value = crate::secret_link_value(&user.identity, label, mirror.as_ref(), &self.store, self.mutable.as_ref()).await?;
-        Ok(value.map(|cid| cid.to_bytes()))
-    }
-
+    /// writing space. It fails if the link's value isn't `props.existing`.
     async fn mint_link(
         &self,
         paths: &[String],
@@ -1432,11 +1475,10 @@ impl UserContext {
         }
         let mirror = self.get_mirror_bat().await?;
         let link = props.to_link(&user.identity);
-        let existing = props.existing.as_deref().map(peergos_multiformats::Cid::cast).transpose()?;
         let target = crate::put_secret_link(
             &caps,
             &link,
-            existing.as_ref(),
+            props.existing.as_ref(),
             &props.user_password,
             props.expiry_epoch_secs,
             props.max_retrievals,
@@ -1447,7 +1489,7 @@ impl UserContext {
         )
         .await?;
         let mut props = props.with_members(members);
-        props.existing = Some(target.to_bytes());
+        props.existing = Some(target);
         // the champ is what resolves the link and the records are the owner's listing,
         // so the champ goes first: a crash between them under-reports membership
         for path in paths {
@@ -1457,6 +1499,13 @@ impl UserContext {
     }
 
     /// An absolute `/owner/a/b` path as a home-relative one, for this user's files.
+    /// A path in the home folder (`docs/a.txt`), given like that or from the server root, as
+    /// the Java client does (`/alice/docs/a.txt`).
+    fn home_path(&self, path: &str) -> Result<String> {
+        let path = if path.starts_with('/') { self.home_relative(path)? } else { path.to_string() };
+        Ok(path.trim_matches('/').to_string())
+    }
+
     fn home_relative(&self, path: &str) -> Result<String> {
         let username = &self.require_user()?.username;
         let trimmed = path.trim_start_matches('/');
@@ -1654,7 +1703,7 @@ impl UserContext {
     /// resolves, and forget it from every item it held.
     pub async fn delete_secret_link(&self, path: &str, label: i64) -> Result<()> {
         let user = self.require_user()?;
-        let path = path.trim_matches('/').to_string();
+        let path = self.home_path(path)?;
         let recorded = crate::get_links(user, &path, self.store.clone(), self.mutable.as_ref()).await?;
         let mut paths: Vec<String> = recorded
             .iter()
@@ -1673,6 +1722,7 @@ impl UserContext {
     /// revoked by rotating keys. The records go first, or the rotation would send
     /// this link again. It is all one commit, so a failure leaves the link as it was.
     pub async fn delete_secret_link_from(&self, label: i64, member_paths: &[String]) -> Result<()> {
+        let member_paths = &member_paths.iter().map(|p| self.home_path(p)).collect::<Result<Vec<_>>>()?;
         let Some(_paused) = self.mutable.pause_commits() else {
             // not buffered yet
             let (ctx, net) = self.buffered();
@@ -1753,16 +1803,16 @@ impl UserContext {
     /// they point at the new ones (`reSendAllSharesAndLinksRecursive`). A link is sent
     /// once, however many of its members are below.
     pub(crate) async fn reshare_all_shares_and_links_recursive(&self, path: &str) -> Result<()> {
-        self.resend_recursive(path, true).await
+        self.resend_recursive(path, true).await.map(|_| ())
     }
 
     /// Make every recorded link to `path`, or to anything below it, again, after their keys
     /// changed.
     async fn remint_links_recursive(&self, path: &str) -> Result<()> {
-        self.resend_recursive(path, false).await
+        self.resend_recursive(path, false).await.map(|_| ())
     }
 
-    async fn resend_recursive(&self, path: &str, shares: bool) -> Result<()> {
+    async fn resend_recursive(&self, path: &str, shares: bool) -> Result<Remade> {
         let user = self.require_user()?;
         let trimmed = path.split('/').filter(|c| !c.is_empty()).collect::<Vec<_>>().join("/");
         let prefix = format!("{trimmed}/");
@@ -1777,7 +1827,7 @@ impl UserContext {
                 }
             }
         }
-        let mut sent = std::collections::HashSet::new();
+        let mut sent = Remade::new();
         for t in targets {
             // a record can outlive what it was for
             if self.get_in_home(&t).await?.is_none() {
@@ -1789,10 +1839,10 @@ impl UserContext {
                 self.remint_links(&t, &mut sent).await?;
             }
         }
-        Ok(())
+        Ok(sent)
     }
 
-    async fn reshare_with(&self, path: &str, sent_links: &mut std::collections::HashSet<i64>) -> Result<()> {
+    async fn reshare_with(&self, path: &str, sent_links: &mut Remade) -> Result<()> {
         let user = self.require_user()?;
         let new_cap = self
             .get_in_home(path)
@@ -1811,19 +1861,24 @@ impl UserContext {
         self.remint_links(path, sent_links).await
     }
 
-    async fn remint_links(&self, path: &str, sent_links: &mut std::collections::HashSet<i64>) -> Result<()> {
+    async fn remint_links(&self, path: &str, sent_links: &mut Remade) -> Result<()> {
         let user = self.require_user()?;
         let trimmed = path.trim_matches('/');
         // Re-sign each link keeping whatever membership it already has, so re-minting
         // one item of a multi-item link does not drop the others.
-        for mut lp in crate::get_links(user, path, self.store.clone(), self.mutable.as_ref()).await? {
-            if !sent_links.insert(lp.label) {
+        for label in crate::get_links(user, path, self.store.clone(), self.mutable.as_ref()).await?.into_iter().map(|l| l.label) {
+            if sent_links.contains_key(&label) {
                 continue;
             }
+            sent_links.insert(label, None);
             // as the record goes out of date whenever the link is written (`updateSecretLinkAgain`),
             // and a deleted link can leave records, as Java's `FileWrapper.remove` does
-            let Some(current) = self.current_link_value(lp.label).await? else { continue };
-            lp.existing = Some(current);
+            let Some(current) = self.current_link_value(label).await? else { continue };
+            // Then its members, so they're no older than that value, as Java reads both from one
+            // snapshot. A change since is caught by the write, which expects that value.
+            let links = crate::get_links(user, path, self.store.clone(), self.mutable.as_ref()).await?;
+            let Some(mut lp) = links.into_iter().find(|l| l.label == label) else { continue };
+            lp.existing = Some(current.clone());
             let (paths, writable): (Vec<String>, std::collections::HashSet<String>) = if lp.members.is_empty() {
                 let p = trimmed.to_string();
                 let w = if lp.writable { [p.clone()].into_iter().collect() } else { Default::default() };
@@ -1838,7 +1893,8 @@ impl UserContext {
                     .collect::<Result<_>>()?;
                 (paths, writable)
             };
-            self.mint_link(&paths, &writable, lp).await?;
+            let made = self.mint_link(&paths, &writable, lp).await?;
+            sent_links.insert(made.label, made.existing.map(|to| Remint { from: current, to }));
         }
         Ok(())
     }

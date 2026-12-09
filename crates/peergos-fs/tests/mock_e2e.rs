@@ -408,10 +408,10 @@ async fn duplicate_name_cut_and_paste_fails() {
         target.get_latest(),
     );
     let res = peergos_fs::move_to(
-        source_dir.unwrap().capability(),
+        peergos_fs::Folder { cap: source_dir.unwrap().capability(), signer: None },
         "shared.txt",
-        target_dir.unwrap().capability(),
-        false, None, None, store.clone(), mutable.as_ref(),
+        peergos_fs::Folder { cap: target_dir.unwrap().capability(), signer: None },
+        false, None, store.clone(), mutable.as_ref(),
     ).await;
     assert!(res.is_err(), "move onto existing name must fail");
 }
@@ -1061,8 +1061,8 @@ async fn copy_subdir_from_friend() {
     // Bob copies "subdir" from Alice's shared "folder" into his own root
     let _copied = peergos_fs::copy_to(
         &alice_folder, "subdir",
-        &bob_home,
-        Some(bob_s), None, store.clone(), mutable.as_ref(),
+        peergos_fs::Folder { cap: &bob_home, signer: Some(&bob_s) },
+        None, store.clone(), mutable.as_ref(),
     ).await.unwrap();
 
     // Verify the copy in Bob's home
@@ -2333,7 +2333,7 @@ async fn copy_to_file_shared_with_read_access() {
     // Copy the file to destdir
     let destdir = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
         .into_iter().find(|e| e.name == "destdir").unwrap().cap;
-    peergos_fs::copy_to(&subdir, "somefile.txt", &destdir, Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
+    peergos_fs::copy_to(&subdir, "somefile.txt", peergos_fs::Folder { cap: &destdir, signer: Some(&s) }, None, store.clone(), mutable.as_ref()).await.unwrap();
 
     // Original still has shared-with cache
     let shared_orig = peergos_fs::get_shared_with(alice_user, "subdir/somefile.txt", peergos_fs::Access::Read, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2378,7 +2378,7 @@ async fn copy_to_file_shared_with_write_access() {
     peergos_fs::upload_file(&subdir, "somefile.txt", data, None, Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
 
     // Copy the file to destdir before sharing (copy_to doesn't follow link nodes)
-    peergos_fs::copy_to(&subdir, "somefile.txt", &destdir, Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
+    peergos_fs::copy_to(&subdir, "somefile.txt", peergos_fs::Folder { cap: &destdir, signer: Some(&s) }, None, store.clone(), mutable.as_ref()).await.unwrap();
 
     // Now share the original with Bob
     peergos_fs::share_write_access(alice_user, "subdir", &subdir, "somefile.txt", "bob", store.clone(), mutable.as_ref()).await.unwrap();
@@ -2429,7 +2429,7 @@ async fn copy_to_directory_shared_with_read_access() {
     // Copy the dir to destdir
     let destdir = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
         .into_iter().find(|e| e.name == "destdir").unwrap().cap;
-    peergos_fs::copy_to(&home, "subdir", &destdir, Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
+    peergos_fs::copy_to(&home, "subdir", peergos_fs::Folder { cap: &destdir, signer: Some(&s) }, None, store.clone(), mutable.as_ref()).await.unwrap();
 
     // Original still has shared-with entry
     let shared_orig = peergos_fs::get_shared_with(alice_user, "subdir", peergos_fs::Access::Read, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2477,7 +2477,7 @@ async fn copy_to_directory_shared_with_write_access() {
     // Copy the dir to destdir
     let destdir = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
         .into_iter().find(|e| e.name == "destdir").unwrap().cap;
-    peergos_fs::copy_to(&home, "subdir", &destdir, Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
+    peergos_fs::copy_to(&home, "subdir", peergos_fs::Folder { cap: &destdir, signer: Some(&s) }, None, store.clone(), mutable.as_ref()).await.unwrap();
 
     // Original still write-shared
     let shared_orig = peergos_fs::get_shared_with(alice_user, "subdir", peergos_fs::Access::Write, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2527,9 +2527,8 @@ async fn move_to_file_shared_with_read_access() {
     assert!(shared_before.contains(&"bob".to_string()), "file read-shared before move");
 
     // Move the file to destdir (same writer — fast path, keep_access = true)
-    let destdir = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
-        .into_iter().find(|e| e.name == "destdir").unwrap().cap;
-    peergos_fs::move_file(alice_user, &subdir, "subdir", "somefile.txt", &destdir, "destdir", true, Some(s.clone()), store.clone(), mutable.as_ref()).await.unwrap();
+    let (from, to) = (alice.get_by_path("subdir").await.unwrap().unwrap(), alice.get_by_path("destdir").await.unwrap().unwrap());
+    from.move_child("somefile.txt", &to, true).await.unwrap();
 
     // Old path cache cleared
     let shared_old = peergos_fs::get_shared_with(alice_user, "subdir/somefile.txt", peergos_fs::Access::Read, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2576,9 +2575,8 @@ async fn move_to_file_shared_with_write_access() {
     peergos_fs::share_write_access(alice_user, "subdir", &subdir, "somefile.txt", "bob", store.clone(), mutable.as_ref()).await.unwrap();
 
     // Move the file to destdir
-    let destdir = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
-        .into_iter().find(|e| e.name == "destdir").unwrap().cap;
-    peergos_fs::move_file(alice_user, &subdir, "subdir", "somefile.txt", &destdir, "destdir", true, Some(s.clone()), store.clone(), mutable.as_ref()).await.unwrap();
+    let (from, to) = (alice.get_by_path("subdir").await.unwrap().unwrap(), alice.get_by_path("destdir").await.unwrap().unwrap());
+    from.move_child("somefile.txt", &to, true).await.unwrap();
 
     // Old path cache cleared
     let shared_old = peergos_fs::get_shared_with(alice_user, "subdir/somefile.txt", peergos_fs::Access::Write, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2626,9 +2624,8 @@ async fn move_to_directory_shared_with_read_access() {
     peergos_fs::share_read_access(alice_user, "subdir", &subdir, "bob", store.clone(), mutable.as_ref()).await.unwrap();
 
     // Move the dir to destdir
-    let destdir = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
-        .into_iter().find(|e| e.name == "destdir").unwrap().cap;
-    peergos_fs::move_file(alice_user, &home, "", "subdir", &destdir, "destdir", true, Some(s.clone()), store.clone(), mutable.as_ref()).await.unwrap();
+    let to = alice.get_by_path("destdir").await.unwrap().unwrap();
+    alice.get_home().await.unwrap().move_child("subdir", &to, true).await.unwrap();
 
     // Old path cache cleared
     let shared_old = peergos_fs::get_shared_with(alice_user, "subdir", peergos_fs::Access::Read, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2674,9 +2671,8 @@ async fn move_to_directory_shared_with_write_access() {
     peergos_fs::share_write_access(alice_user, "", &home, "subdir", "bob", store.clone(), mutable.as_ref()).await.unwrap();
 
     // Move the dir to destdir
-    let destdir = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
-        .into_iter().find(|e| e.name == "destdir").unwrap().cap;
-    peergos_fs::move_file(alice_user, &home, "", "subdir", &destdir, "destdir", true, Some(s.clone()), store.clone(), mutable.as_ref()).await.unwrap();
+    let to = alice.get_by_path("destdir").await.unwrap().unwrap();
+    alice.get_home().await.unwrap().move_child("subdir", &to, true).await.unwrap();
 
     // Old path cache cleared
     let shared_old = peergos_fs::get_shared_with(alice_user, "subdir", peergos_fs::Access::Write, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2812,7 +2808,7 @@ async fn move_file_to_different_writer_read_access() {
     let data = b"Hello Peergos friend!";
 
     let subdir = peergos_fs::create_directory(&home, "subdir", Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
-    let destdir = peergos_fs::create_directory(&home, "destdir", Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
+    let _destdir = peergos_fs::create_directory(&home, "destdir", Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
     let file_cap = peergos_fs::upload_file(&subdir, "somefile.txt", data, None, Some(s.clone()), None, store.clone(), mutable.as_ref()).await.unwrap();
 
     // Share file with Bob (read access)
@@ -2830,7 +2826,8 @@ async fn move_file_to_different_writer_read_access() {
     let destdir_cap = destdir_actual.cap;
 
     // Move file to destdir, in a different writing space
-    peergos_fs::move_file(alice_user, &subdir, "subdir", "somefile.txt", &destdir_cap, "destdir", true, Some(s.clone()), store.clone(), mutable.as_ref()).await.unwrap();
+    let (from, to) = (alice.get_by_path("subdir").await.unwrap().unwrap(), alice.get_by_path("destdir").await.unwrap().unwrap());
+    from.move_child("somefile.txt", &to, true).await.unwrap();
 
     // Old path cache cleared
     let shared_old = peergos_fs::get_shared_with(alice_user, "subdir/somefile.txt", peergos_fs::Access::Read, store.clone(), mutable.as_ref()).await.unwrap();
@@ -2874,14 +2871,10 @@ async fn move_file_to_different_writer_write_access() {
 
     // Put destdir in a different writer subspace
     peergos_fs::share_write_access(alice_user, "", &home, "destdir", "bob", store.clone(), mutable.as_ref()).await.unwrap();
-    let destdir_link_entry = peergos_fs::list_directory(&home, store.clone(), mutable.as_ref()).await.unwrap()
-        .into_iter().find(|e| e.name == "destdir").unwrap();
-    let destdir_actual = peergos_fs::list_directory(&destdir_link_entry.cap, store.clone(), mutable.as_ref()).await.unwrap()
-        .into_iter().next().expect("link node has a target");
-    let destdir_cap = destdir_actual.cap;
 
     // Move file with keep_access=false -> slow path (re-encrypt), shares don't carry
-    peergos_fs::move_file(alice_user, &subdir, "subdir", "somefile.txt", &destdir_cap, "destdir", false, Some(s.clone()), store.clone(), mutable.as_ref()).await.unwrap();
+    let (from, to) = (alice.get_by_path("subdir").await.unwrap().unwrap(), alice.get_by_path("destdir").await.unwrap().unwrap());
+    from.move_child("somefile.txt", &to, false).await.unwrap();
 
     // Old path cache has no entries (file was never shared)
     let shared_old = peergos_fs::get_shared_with(alice_user, "subdir/somefile.txt", peergos_fs::Access::Write, store.clone(), mutable.as_ref()).await.unwrap();
@@ -4888,7 +4881,7 @@ async fn conflicting_move_across_writing_spaces_changes_nothing() {
         .unwrap();
 
     let net = peergos_core::BufferedNetwork::with_defaults(store, mutable);
-    peergos_fs::move_to(home.capability(), "a.txt", &target, true, home.signer().cloned(), None, net.storage(), net.pointers().as_ref())
+    peergos_fs::move_to(home.as_folder(), "a.txt", peergos_fs::Folder { cap: &target, signer: home.signer() }, true, None, net.storage(), net.pointers().as_ref())
         .await
         .unwrap();
     home.upload("b.txt", b"more").await.unwrap();
@@ -4960,7 +4953,8 @@ async fn move_rotating_keys_into_a_folder_not_yet_committed() {
     let target = peergos_fs::create_directory(home.capability(), "target", signer.clone(), None, net.storage(), net.pointers().as_ref())
         .await
         .unwrap();
-    peergos_fs::move_to(home.capability(), "docs", &target, false, signer, None, net.storage(), net.pointers().as_ref()).await.unwrap();
+    let to = peergos_fs::Folder { cap: &target, signer: signer.as_ref() };
+    peergos_fs::move_to(home.as_folder(), "docs", to, false, None, net.storage(), net.pointers().as_ref()).await.unwrap();
     net.commit(&target.owner).await.unwrap();
     assert_eq!(ctx.get_by_path("target/docs/nested/a.txt").await.unwrap().unwrap().read().await.unwrap(), b"data");
 }
@@ -5096,7 +5090,11 @@ async fn interrupt_link_removal(access: peergos_fs::Access, delete: bool) {
                 ctx.delete_secret_link(&removed, link.label).await
             } else {
                 let writable: Vec<String> = writable.iter().filter(|path| **path == kept).cloned().collect();
-                ctx.set_secret_link_members(&paths[..1], &writable, link.clone()).await.map(|_| ())
+                // as it is now, as an app would, since a try that reached the server changed it
+                let links = ctx.get_all_secret_links().await?;
+                let now = links.into_iter().find(|l| l.props.label == link.label).map(|l| l.props);
+                let now = now.ok_or_else(|| peergos_core::Error::Protocol("the link is gone".into()))?;
+                ctx.set_secret_link_members(&paths[..1], &writable, now).await.map(|_| ())
             }
         };
 
@@ -5181,6 +5179,8 @@ async fn link_deletion_with_a_failed_read() {
 struct PausingPoster {
     inner: Poster,
     uses_left: AtomicI64,
+    /// If set, only uses of this writer count, along with every commit.
+    writer: std::sync::Mutex<Option<String>>,
     paused: tokio::sync::Notify,
     resumed: tokio::sync::Notify,
 }
@@ -5190,6 +5190,7 @@ impl PausingPoster {
         let connection = Arc::new(PausingPoster {
             inner: server.poster(),
             uses_left: AtomicI64::new(0),
+            writer: std::sync::Mutex::new(None),
             paused: tokio::sync::Notify::new(),
             resumed: tokio::sync::Notify::new(),
         });
@@ -5204,9 +5205,20 @@ impl PausingPoster {
         self.uses_left.store(nth, Ordering::SeqCst);
     }
 
+    /// Pause before the `nth` use of `writer`'s pointer from now, counting commits too, as they
+    /// don't say which writers they're for.
+    fn pause_at_use_of(&self, nth: i64, writer: &peergos_core::PublicKeyHash) {
+        *self.writer.lock().unwrap() = Some(format!("writer={writer}"));
+        self.pause_at(nth);
+    }
+
     async fn pause_before(&self, url: &str) {
         let uses_pointer = ["mutable/getPointer", "mutable/setPointer", "bulk/commit"].iter().any(|call| url.contains(call));
-        if uses_pointer && self.uses_left.fetch_sub(1, Ordering::SeqCst) == 1 {
+        let counts = match &*self.writer.lock().unwrap() {
+            Some(writer) => url.contains(writer) || !url.contains("writer="),
+            None => true,
+        };
+        if uses_pointer && counts && self.uses_left.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.paused.notify_one();
             self.resumed.notified().await;
         }
@@ -5378,8 +5390,7 @@ async fn file_added_to_full_folder_during_move_rotating_keys() {
     let docs = full_docs(&home).await;
 
     let net = peergos_core::BufferedNetwork::with_defaults(store, mutable);
-    let signer = home.signer().cloned();
-    peergos_fs::move_to(home.capability(), "docs", target.capability(), false, signer, None, net.storage(), net.pointers().as_ref())
+    peergos_fs::move_to(home.as_folder(), "docs", target.as_folder(), false, None, net.storage(), net.pointers().as_ref())
         .await
         .unwrap();
     docs.upload("new.txt", b"more").await.unwrap();
@@ -5641,7 +5652,9 @@ async fn shared_with_records_follow_renames_and_moves() {
     let resent = caps.iter().find(|c| c.writer == new_a.writer && c.map_key == new_a.map_key).expect("the share was sent again");
     assert_eq!(peergos_fs::read_file(resent, store.clone(), mutable.as_ref()).await.unwrap().1, b"alpha");
 
-    // the link can still be edited, by its new paths
+    // the link can still be edited, by its new paths, as it is now that the move has made it again
+    let links = ctx.get_all_secret_links().await.unwrap();
+    let props = links.into_iter().find(|l| l.props.label == props.label).unwrap().props;
     ctx.set_secret_link_members(&["w/papers/b.txt".to_string(), "other.txt".to_string()], &[], props).await.unwrap();
 
     // a move that drops access drops the records
@@ -6008,6 +6021,26 @@ async fn move_out_of_writing_space_into_plain_folder() {
     }
 }
 
+/// Copying into a plain folder in another writing space signs with that writing space's key.
+#[tokio::test]
+async fn copy_into_plain_folder_in_another_writing_space() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.upload("a.txt", b"alpha").await.unwrap();
+    home.mkdir("space").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "space", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    ctx.get_by_path("space").await.unwrap().unwrap().mkdir("inner").await.unwrap();
+    let inner = ctx.get_by_path("space/inner").await.unwrap().unwrap();
+
+    home.copy_child("a.txt", &inner).await.unwrap();
+    let copy = ctx.get_by_path("space/inner/a.txt").await.unwrap().unwrap();
+    assert_eq!(copy.read().await.unwrap(), b"alpha");
+}
+
 /// What's below a folder shared for editing is signed for with its writer's key, not the home
 /// folder's.
 #[tokio::test]
@@ -6238,6 +6271,351 @@ async fn link_deleted_while_revoking_stays_deleted() {
 
         let opened = peergos_fs::retrieve_secret_link_capabilities(&link, other_store.as_ref(), None).await;
         assert!(opened.is_err(), "deleted before pointer use {nth}: the link was brought back");
+    }
+    panic!("it never finished");
+}
+
+/// A path from the server root, as the Java client uses, means the same as one in the home
+/// folder.
+#[tokio::test]
+async fn paths_from_the_server_root() {
+    let sharing = Sharing::new().await;
+    sharing.alice.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    let link = sharing.alice.create_secret_link("/alice/docs", false, "", None, None).await.unwrap();
+    let caps = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap();
+    let opens = peergos_fs::reconstruct_link_path(&caps[0], sharing.store.clone(), sharing.mutable.as_ref()).await.unwrap();
+    assert_eq!(opens, "/alice/docs");
+
+    sharing.alice.share_read_access("/alice/docs", "bob").await.unwrap();
+    assert!(sharing.bob_can_open("docs").await);
+    assert!(sharing.alice.share_read_access("/bob/docs", "bob").await.is_err(), "a friend's file was shared");
+}
+
+/// Adding to a link that's been changed somewhere else since fails, as in Java, rather than
+/// losing that change.
+#[tokio::test]
+async fn adding_to_a_link_changed_elsewhere() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        home.upload(name, name.as_bytes()).await.unwrap();
+    }
+    let props = sharing.alice.create_secret_link_to(&["a.txt".to_string()], &[], "", None, None).await.unwrap();
+    let link = sharing.alice.secret_link_string(&props).unwrap();
+    let links = sharing.alice.get_all_secret_links().await.unwrap();
+    let before = links.iter().find(|l| l.props.label == props.label).unwrap();
+    // on another device
+    sharing.alice.add_to_secret_link(before, "b.txt", false).await.unwrap();
+
+    let _ = sharing.alice.add_to_secret_link(before, "c.txt", false).await;
+    let mut opens = Vec::new();
+    for cap in peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap() {
+        opens.push(peergos_fs::reconstruct_link_path(&cap, sharing.store.clone(), sharing.mutable.as_ref()).await.unwrap());
+    }
+    assert!(opens.contains(&"/alice/b.txt".to_string()), "the other device's change was lost");
+}
+
+/// Another device changes a file's keys, at each point in turn while it's being shared. The
+/// friend must be sent the new ones, or sharing must fail.
+#[tokio::test]
+async fn keys_changed_while_sharing() {
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = PausingPoster::connect(&server);
+    sign_up("alice", "apw", &poster, &store, &mutable).await;
+    sign_up("bob", "bpw", &poster, &store, &mutable).await;
+    befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+    let alice = login("alice", "apw", &poster, &store, &mutable).await;
+    let bob = login("bob", "bpw", &poster, &store, &mutable).await;
+    let friends = peergos_fs::get_friends(bob.user().unwrap(), store.clone(), mutable.as_ref()).await.unwrap();
+    let folder = friends.into_iter().find(|e| e.owner_name == "alice").unwrap().pointer;
+    let (other_poster, other_store, other_mutable) = server.connect();
+    let other = peergos_fs::UserContext::from_session(alice.user().unwrap().clone(), other_poster, other_store, other_mutable);
+    let home = alice.get_home().await.unwrap();
+
+    for nth in 1..1000 {
+        let name = format!("a-{nth}.txt");
+        home.upload(&name, b"alpha").await.unwrap();
+        let props = alice.create_secret_link_to(std::slice::from_ref(&name), &[], "", None, None).await.unwrap();
+
+        connection.pause_at(nth);
+        let sharing = alice.share_read_access(&name, "bob");
+        tokio::pin!(sharing);
+        tokio::select! {
+            result = &mut sharing => return result.unwrap(),
+            _ = connection.paused.notified() => {}
+        }
+        // which changes its keys
+        other.delete_secret_link_from(props.label, std::slice::from_ref(&name)).await.unwrap();
+        connection.resumed.notify_one();
+        if sharing.await.is_err() {
+            alice.share_read_access(&name, "bob").await.unwrap_or_else(|e| panic!("paused at pointer use {nth}, then trying again failed: {e}"));
+        }
+
+        let mut sent = false;
+        for cap in peergos_fs::read_shared_capabilities(&folder, store.clone(), mutable.as_ref()).await.unwrap() {
+            let opens = peergos_fs::reconstruct_link_path(&cap, store.clone(), mutable.as_ref()).await;
+            sent |= opens.is_ok_and(|path| path == format!("/alice/{name}"));
+        }
+        assert!(sent, "paused at pointer use {nth}: bob was sent keys that don't work");
+    }
+    panic!("it never finished");
+}
+
+/// The same for deleting a link, which must still stop it giving access.
+#[tokio::test]
+async fn deleting_a_link_by_its_path_from_the_server_root() {
+    let sharing = Sharing::new().await;
+    sharing.alice.get_home().await.unwrap().mkdir("docs").await.unwrap();
+    let props = sharing.alice.create_secret_link_to(&["/alice/docs".to_string()], &[], "", None, None).await.unwrap();
+    let link = sharing.alice.secret_link_string(&props).unwrap();
+    let opened = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await.unwrap();
+
+    sharing.alice.delete_secret_link("/alice/docs", props.label).await.unwrap();
+    let still = peergos_fs::retrieve_file_metadata(&opened[0], sharing.store.clone(), sharing.mutable.as_ref()).await;
+    assert!(still.is_err(), "whoever opened the link can still open what it gave");
+}
+
+/// Another device adds to a link, at each point in turn while this one changes it. That change
+/// mustn't be lost: this one fails instead, unless it was saved first.
+#[tokio::test]
+async fn link_changed_elsewhere_during_an_edit() {
+    link_changed_elsewhere_during(false, false).await;
+}
+
+/// The same, making something writable, which moves it into its own writing space, and that
+/// makes the link again.
+#[tokio::test]
+async fn link_changed_elsewhere_while_making_something_writable() {
+    link_changed_elsewhere_during(true, false).await;
+}
+
+/// The same, for something already in another writing space, which moving it out of doesn't
+/// change the home folder.
+#[tokio::test]
+async fn link_changed_elsewhere_while_making_something_in_another_writing_space_writable() {
+    link_changed_elsewhere_during(true, true).await;
+}
+
+async fn link_changed_elsewhere_during(writable: bool, in_another_space: bool) {
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = PausingPoster::connect(&server);
+    let alice = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let (other_poster, other_store, other_mutable) = server.connect();
+    let other = peergos_fs::UserContext::from_session(alice.user().unwrap().clone(), other_poster, other_store, other_mutable);
+    let home = alice.get_home().await.unwrap();
+
+    let identity = alice.user().unwrap().identity.clone();
+
+    for nth in 1..1000 {
+        let case = format!("writable: {writable}, in another writing space: {in_another_space}, paused at use {nth} of where links are kept");
+        let folder = format!("docs-{nth}");
+        let docs = home.mkdir(&folder).await.unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|name| format!("{folder}/{name}.txt"));
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            docs.upload(name, b"data").await.unwrap();
+        }
+        if in_another_space {
+            peergos_fs::move_dir_to_own_writer(home.capability(), &folder, home.signer().cloned(), None, store.clone(), mutable.as_ref())
+                .await
+                .unwrap();
+        }
+        let paths = [a.clone(), b.clone()];
+        let props = alice.create_secret_link_to(&paths, &[], "", None, None).await.unwrap();
+        let writable_paths = if writable { vec![b.clone()] } else { Vec::new() };
+
+        connection.pause_at_use_of(nth, &identity);
+        let editing = alice.set_secret_link_members(&paths, &writable_paths, props.clone());
+        tokio::pin!(editing);
+        tokio::select! {
+            result = &mut editing => {
+                result.unwrap();
+                return;
+            }
+            _ = connection.paused.notified() => {}
+        }
+        let links = other.get_all_secret_links().await.unwrap();
+        let now = links.iter().find(|l| l.props.label == props.label).unwrap();
+        other.add_to_secret_link(now, &c, false).await.unwrap();
+        connection.resumed.notify_one();
+        let _ = editing.await;
+
+        let mut opens = Vec::new();
+        for cap in peergos_fs::retrieve_secret_link_capabilities(&alice.secret_link_string(&props).unwrap(), store.as_ref(), None).await.unwrap() {
+            let path = peergos_fs::reconstruct_link_path(&cap, store.clone(), mutable.as_ref()).await;
+            opens.push(path.unwrap_or_else(|e| panic!("{case}: something in the link doesn't open: {e}")));
+        }
+        assert!(opens.contains(&format!("/alice/{c}")), "{case}: the other device's change was lost");
+    }
+    panic!("it never finished");
+}
+
+/// Both folders of a move within a writing space are in it, so either one's signer will do.
+#[tokio::test]
+async fn move_within_a_writing_space_given_one_signer() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("space").await.unwrap();
+    let space = peergos_fs::move_dir_to_own_writer(home.capability(), "space", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    let space_dir = ctx.get_by_path("space").await.unwrap().unwrap();
+    space_dir.upload("a.txt", b"alpha").await.unwrap();
+    space_dir.mkdir("inner").await.unwrap();
+    let inner = ctx.get_by_path("space/inner").await.unwrap().unwrap();
+
+    // the top of a writing space has its own
+    let from = peergos_fs::Folder { cap: &space, signer: None };
+    peergos_fs::move_to(from, "a.txt", inner.as_folder(), true, None, store.clone(), mutable.as_ref()).await.unwrap();
+    assert_eq!(ctx.get_by_path("space/inner/a.txt").await.unwrap().unwrap().read().await.unwrap(), b"alpha");
+}
+
+/// A delete signed with the wrong key fails before it changes anything.
+#[tokio::test]
+async fn delete_with_the_wrong_signer_changes_nothing() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("space").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "space", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    let inner = ctx.get_by_path("space").await.unwrap().unwrap().mkdir("inner").await.unwrap();
+    inner.mkdir("shared").await.unwrap().upload("a.txt", b"alpha").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(inner.capability(), "shared", inner.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+
+    // the home folder's, not the one for the writing space `inner` is in
+    let deleted = peergos_fs::delete_child(inner.capability(), "shared", home.signer().cloned(), None, store.clone(), mutable.as_ref()).await;
+    assert!(deleted.is_err(), "it was signed with the wrong key");
+    let left = ctx.get_by_path("space/inner/shared/a.txt").await.ok().flatten();
+    assert!(left.is_some(), "it was deleted anyway");
+}
+
+/// Changing a link needs the value it has, as in Java, so a copy without one can't overwrite it.
+#[tokio::test]
+async fn changing_a_link_without_its_value() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    for name in ["a.txt", "b.txt"] {
+        home.upload(name, name.as_bytes()).await.unwrap();
+    }
+    let mut props = sharing.alice.create_secret_link_to(&["a.txt".to_string()], &[], "", None, None).await.unwrap();
+    props.existing = None;
+
+    let paths = ["a.txt".to_string(), "b.txt".to_string()];
+    let changed = sharing.alice.set_secret_link_members(&paths, &[], props).await;
+    assert!(changed.is_err(), "it was changed without knowing what it was");
+}
+
+/// Moving something shared for editing under a new name renames it where the friend sees it
+/// too, as Java's `moveTo` and renaming do.
+#[tokio::test]
+async fn move_and_rename_of_something_shared_for_editing() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("docs").await.unwrap();
+    home.mkdir("target").await.unwrap();
+    sharing.share("docs", peergos_fs::Access::Write).await.unwrap();
+
+    let home = sharing.alice.get_home().await.unwrap();
+    let target = sharing.alice.get_by_path("target").await.unwrap().unwrap();
+    peergos_fs::move_to_as(home.as_folder(), "docs", target.as_folder(), "papers", true, None, sharing.store.clone(), sharing.mutable.as_ref())
+        .await
+        .unwrap();
+    assert!(sharing.bob_can_write("target/papers").await, "bob sees it under its old name");
+}
+
+/// The same across writing spaces, buffered, as moving within one is done above.
+#[tokio::test]
+async fn move_and_rename_across_writing_spaces_of_something_shared_for_editing() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    home.mkdir("docs").await.unwrap();
+    home.mkdir("target").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "target", home.signer().cloned(), None, sharing.store.clone(), sharing.mutable.as_ref())
+        .await
+        .unwrap();
+    sharing.share("docs", peergos_fs::Access::Write).await.unwrap();
+
+    let home = sharing.alice.get_home().await.unwrap();
+    let target = sharing.alice.get_by_path("target").await.unwrap().unwrap();
+    let net = peergos_core::BufferedNetwork::with_defaults(sharing.store.clone(), sharing.mutable.clone());
+    peergos_fs::move_to_as(home.as_folder(), "docs", target.as_folder(), "papers", true, None, net.storage(), net.pointers().as_ref())
+        .await
+        .unwrap();
+    net.commit_atomically(&sharing.alice.user().unwrap().identity).await.unwrap();
+    assert!(sharing.bob_can_write("target/papers").await, "bob sees it under its old name");
+}
+
+/// Changing a link that's been deleted fails, even from a record without its value, rather than
+/// making it again.
+#[tokio::test]
+async fn changing_a_deleted_link() {
+    let sharing = Sharing::new().await;
+    let home = sharing.alice.get_home().await.unwrap();
+    for name in ["a.txt", "b.txt"] {
+        home.upload(name, name.as_bytes()).await.unwrap();
+    }
+    let mut props = sharing.alice.create_secret_link_to(&["a.txt".to_string()], &[], "", None, None).await.unwrap();
+    let link = sharing.alice.secret_link_string(&props).unwrap();
+    let user = sharing.alice.user().unwrap();
+    let mirror = sharing.alice.get_mirror_bat().await.unwrap();
+    peergos_fs::delete_secret_link(&user.identity, &user.signer, props.label, mirror.as_ref(), &sharing.store, sharing.mutable.as_ref())
+        .await
+        .unwrap();
+    // as recorded before links' values were
+    props.existing = None;
+
+    let paths = ["a.txt".to_string(), "b.txt".to_string()];
+    let changed = sharing.alice.set_secret_link_members(&paths, &[], props).await;
+    assert!(changed.is_err(), "a deleted link was changed");
+    let opened = peergos_fs::retrieve_secret_link_capabilities(&link, sharing.store.as_ref(), None).await;
+    assert!(opened.is_err(), "the link was made again");
+}
+
+/// Another device renames a folder in its own writing space, and makes a new one with its old
+/// name, at each point in turn while it's being deleted. The renamed one mustn't be emptied.
+#[tokio::test]
+async fn folder_renamed_and_replaced_while_deleting_it() {
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = PausingPoster::connect(&server);
+    let alice = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let (other_poster, other_store, other_mutable) = server.connect();
+    let other = peergos_fs::UserContext::from_session(alice.user().unwrap().clone(), other_poster, other_store, other_mutable);
+
+    for nth in 1..1000 {
+        let [name, renamed] = [format!("space-{nth}"), format!("renamed-{nth}")];
+        let home = alice.get_home().await.unwrap();
+        home.mkdir(&name).await.unwrap().upload("a.txt", b"alpha").await.unwrap();
+        peergos_fs::move_dir_to_own_writer(home.capability(), &name, home.signer().cloned(), None, store.clone(), mutable.as_ref())
+            .await
+            .unwrap();
+
+        let home = alice.get_home().await.unwrap();
+        connection.pause_at(nth);
+        let deleting = home.remove_child(&name);
+        tokio::pin!(deleting);
+        tokio::select! {
+            result = &mut deleting => {
+                result.unwrap();
+                return;
+            }
+            _ = connection.paused.notified() => {}
+        }
+        let _ = other.get_home().await.unwrap().rename_child(&name, &renamed).await;
+        let _ = other.get_home().await.unwrap().mkdir(&name).await;
+        connection.resumed.notify_one();
+        let _ = deleting.await;
+
+        let listed = peergos_fs::list_directory(alice.get_home().await.unwrap().capability(), store.clone(), mutable.as_ref()).await.unwrap();
+        if listed.iter().any(|e| e.name == renamed) {
+            let file = alice.get_by_path(&format!("{renamed}/a.txt")).await.ok().flatten();
+            assert!(file.is_some(), "paused at pointer use {nth}: the renamed folder was emptied");
+        }
     }
     panic!("it never finished");
 }

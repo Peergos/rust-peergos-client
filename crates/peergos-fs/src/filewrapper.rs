@@ -153,6 +153,10 @@ impl FileWrapper {
     pub fn capability(&self) -> &AbsoluteCapability {
         &self.cap
     }
+    /// This, as a folder to write to.
+    pub fn as_folder(&self) -> crate::Folder<'_> {
+        crate::Folder { cap: &self.cap, signer: self.signer.as_ref() }
+    }
     pub fn properties(&self) -> &FileProperties {
         &self.props
     }
@@ -677,8 +681,7 @@ impl FileWrapper {
         let net = peergos_core::BufferedNetwork::with_defaults(self.store.clone(), self.mutable.clone());
         let store: Arc<dyn ContentAddressedStorage> = net.storage();
         let mutable: Arc<dyn MutablePointers> = net.pointers();
-        let (signer, target_signer) = (self.signer.clone(), target.signer.clone());
-        let moved = crate::move_to_as(&self.cap, name, &target.cap, name, keep_access, signer, target_signer, self.mirror_bat.as_ref(), store.clone(), mutable.as_ref())
+        let moved = crate::move_to_as(self.as_folder(), name, target.as_folder(), name, keep_access, self.mirror_bat.as_ref(), store.clone(), mutable.as_ref())
             .await?;
         let _paused = mutable.pause_commits();
         if let (Some(s), Some(entry)) = (&self.sharing, entry) {
@@ -713,7 +716,7 @@ impl FileWrapper {
 
     /// Copy a child of this directory into `target` (`copyTo`, unique-named).
     pub async fn copy_child(&self, name: &str, target: &FileWrapper) -> Result<AbsoluteCapability> {
-        crate::copy_to(&self.cap, name, &target.cap, self.signer.clone(), self.mirror_bat.as_ref(), self.store.clone(), self.mutable.as_ref())
+        crate::copy_to(&self.cap, name, target.as_folder(), self.mirror_bat.as_ref(), self.store.clone(), self.mutable.as_ref())
             .await
     }
 }

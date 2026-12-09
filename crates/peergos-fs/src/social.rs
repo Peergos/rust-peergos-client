@@ -1598,8 +1598,8 @@ pub struct LinkProperties {
     pub open: bool,
     pub max_retrievals: Option<i64>,
     pub expiry_epoch_secs: Option<i64>,
-    /// The cid of the stored link target, as merkle link bytes.
-    pub existing: Option<Vec<u8>>,
+    /// The cid of the stored link target.
+    pub existing: Option<peergos_multiformats::Cid>,
     /// What is in the link. Empty on every link written before members existed,
     /// which is a one member link of the file it is recorded under.
     pub members: Vec<LinkMember>,
@@ -1651,7 +1651,7 @@ impl LinkProperties {
             b = b.put("e", CborObject::Long(e));
         }
         if let Some(h) = &self.existing {
-            b = b.put("h", CborObject::MerkleLink(h.clone()));
+            b = b.put("h", CborObject::MerkleLink(h.to_bytes()));
         }
         // absent on every link written before members existed, which is a one member link
         if !self.members.is_empty() {
@@ -1669,7 +1669,7 @@ impl LinkProperties {
             open: cbor.get("o").and_then(|c| c.as_bool()).unwrap_or(false),
             max_retrievals: cbor.get("m").and_then(|c| c.as_long()),
             expiry_epoch_secs: cbor.get("e").and_then(|c| c.as_long()),
-            existing: cbor.get("h").and_then(|c| c.as_link()).map(|l| l.to_vec()),
+            existing: cbor.get("h").and_then(|c| c.as_link()).and_then(|l| peergos_multiformats::Cid::cast(l).ok()),
             members: match cbor.get("ms").and_then(|c| c.as_list()) {
                 Some(ms) => ms.iter().map(LinkMember::from_cbor).collect::<Option<Vec<_>>>()?,
                 None => Vec::new(),
@@ -3124,40 +3124,3 @@ pub async fn delete_group(
     delete_shared_child(user, group_uid, store, mutable).await
 }
 
-/// `move` with shared-with cache maintenance (`FileWrapper.moveTo`): move `name`
-/// from `source_parent` into `target`. A move that keeps every key takes the
-/// records of who it and everything below it is shared with along; any other
-/// rotates the keys, breaking old shares, so the records are dropped. A move to
-/// another writing space sends the shares again, but not links:
-/// `FileWrapper::move_child` sends those too.
-#[allow(clippy::too_many_arguments)]
-pub async fn move_file(
-    user: &LoggedInUser,
-    source_parent: &AbsoluteCapability,
-    source_path: &str,
-    name: &str,
-    target: &AbsoluteCapability,
-    target_path: &str,
-    keep_access: bool,
-    entry_signer: Option<peergos_core::keys::SigningPrivateKeyAndPublicHash>,
-    store: Arc<dyn ContentAddressedStorage>,
-    mutable: &dyn MutablePointers,
-) -> Result<AbsoluteCapability> {
-    let old_file_path = join_path(source_path, name);
-    let new_file_path = join_path(target_path, name);
-    let entry = list_directory(source_parent, store.clone(), mutable).await?.into_iter().find(|e| e.name == name);
-    // the moves that keep every key
-    let kept = keep_access && (target.writer == source_parent.writer || entry.as_ref().is_some_and(|e| e.cap.writer == source_parent.writer));
-
-    let new_cap =
-        crate::move_to(source_parent, name, target, keep_access, entry_signer, user.mirror_bat_id().as_ref(), store.clone(), mutable).await?;
-    if kept {
-        move_shared_with(user, &old_file_path, &new_file_path, store.clone(), mutable).await?;
-        if entry.is_some_and(|e| e.cap.writer != new_cap.writer) {
-            reshare_below(user, &new_file_path, true, store, mutable).await?;
-        }
-    } else {
-        clear_shared_with(user, &old_file_path, store, mutable).await?;
-    }
-    Ok(new_cap)
-}

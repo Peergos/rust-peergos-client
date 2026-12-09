@@ -65,7 +65,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // FAST move: doc.txt -> dest/ (both share home's writer).
     println!("\n== Fast move (same writer) ==");
-    let moved = peergos_fs::move_to(&home, "doc.txt", &dest, true, Some(signer.clone()), None, store.clone(), &mutable).await?;
+    let (from, to) = (peergos_fs::Folder { cap: &home, signer: Some(&signer) }, peergos_fs::Folder { cap: &dest, signer: Some(&signer) });
+    let moved = peergos_fs::move_to(from, "doc.txt", to, true, None, store.clone(), &mutable).await?;
     assert_eq!(moved.map_key, doc.map_key, "fast move should keep the same capability (map key)");
     let home_names = names(&home, store.clone(), &mutable).await;
     let dest_names = names(&dest, store.clone(), &mutable).await;
@@ -89,7 +90,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     peergos_fs::create_directory(&home, "vault", Some(signer.clone()), None, store.clone(), &mutable).await?;
     let vault = peergos_fs::move_dir_to_own_writer(&home, "vault", None, None, store.clone(), &mutable).await?;
     println!("  vault has its own writer: {}", vault.writer != home.writer);
-    let new_folder = peergos_fs::move_to(&home, "folder", &vault, true, Some(signer.clone()), None, store.clone(), &mutable).await?;
+    // vault is the top of a writing space, so it has its own signer
+    let (from, to) = (peergos_fs::Folder { cap: &home, signer: Some(&signer) }, peergos_fs::Folder { cap: &vault, signer: None });
+    let new_folder = peergos_fs::move_to(from, "folder", to, true, None, store.clone(), &mutable).await?;
     let home_names = names(&home, store.clone(), &mutable).await;
     let vault_names = names(&vault, store.clone(), &mutable).await;
     println!("  home now: {home_names:?}");

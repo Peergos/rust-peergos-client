@@ -186,11 +186,11 @@ impl SyncFilesystem for PeergosSyncFS {
 
             // fast path (metadata-only) when both dirs share a writer, otherwise copy-under-fresh-keys + delete,
             // and the new name in the same write
-            peergos_fs::move_to_as(
-                &src_parent_cap, &src_name, &tgt_parent_cap, &tgt_name, true,
-                Some(signer.clone()), Some(signer), self.mirror_bat_id().as_ref(),
-                self.bstore(), &*self.bmutable(),
-            ).await?;
+            // the source's signer for both, as sync only finds the signers of writing spaces
+            let from = peergos_fs::Folder { cap: &src_parent_cap, signer: Some(&signer) };
+            let to = peergos_fs::Folder { cap: &tgt_parent_cap, signer: Some(&signer) };
+            peergos_fs::move_to_as(from, &src_name, to, &tgt_name, true, self.mirror_bat_id().as_ref(), self.bstore(), &*self.bmutable())
+                .await?;
 
             Ok(())
         }
