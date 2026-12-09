@@ -82,6 +82,20 @@ impl MockServer {
         }
     }
 
+    /// A separate server that starts out as a copy of this one, which mustn't be in use.
+    pub fn fork(&self) -> MockServer {
+        MockServer {
+            blocks: Arc::new(RamStorage::clone(&self.blocks)),
+            pointers: Arc::new(Mutex::new(self.pointers.lock().unwrap().clone())),
+            accounts: Arc::new(Mutex::new(self.accounts.lock().unwrap().clone())),
+            follow_requests: Arc::new(Mutex::new(self.follow_requests.lock().unwrap().clone())),
+            server_id: self.server_id.clone(),
+            bulk_endpoints: Arc::new(AtomicBool::new(self.bulk_enabled())),
+            requests: Arc::default(),
+            blocks_only_commits: Arc::default(),
+        }
+    }
+
     /// Answer `bulk/commit` and `block/put/bulk/v2` with a 404, as a server that
     /// predates them does.
     pub fn disable_bulk_endpoints(&self) {

@@ -29,3 +29,4 @@ peergos-mock-server = { path = "../peergos-mock-server" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 webp = "0.3"
+proptest = "1"

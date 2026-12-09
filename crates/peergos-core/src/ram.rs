@@ -16,6 +16,12 @@ pub struct RamStorage {
     blocks: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
 }
 
+impl Clone for RamStorage {
+    fn clone(&self) -> RamStorage {
+        RamStorage { blocks: Mutex::new(self.blocks.lock().unwrap().clone()) }
+    }
+}
+
 impl RamStorage {
     pub fn new() -> RamStorage {
         RamStorage::default()
