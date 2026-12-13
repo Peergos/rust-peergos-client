@@ -3899,7 +3899,10 @@ async fn finish_transaction(
         let net = BufferedNetwork::with_defaults(store, mutable);
         let file_cap =
             Box::pin(finish_transaction(home_cap, dir_cap, txn, mirror_bat, net.storage(), net.pointers())).await?;
-        net.commit(&txn.owner).await?;
+        // The file's link and the removal of its record are saved together or not at all, as in
+        // Java's `atomicallyClearTransactionsAndAddToParent`. If only the link were saved,
+        // clearing the record would delete the chunks of a file that's there.
+        net.commit_atomically(&txn.owner).await?;
         return Ok(file_cap);
     };
     // The transaction's writer is the parent's writer, so it links the child too.
@@ -4443,7 +4446,9 @@ pub async fn upload_subtree(
             commit_small_batch(&dir_cap, &base_signer, mirror_bat, batch, &bstore, bmutable.as_ref()).await?;
         }
     }
-    net.commit(&owner).await
+    // This can hold the link to a large file whose upload record was saved earlier, when the
+    // buffer filled. The two are saved together, as in finish_transaction.
+    net.commit_atomically(&owner).await
 }
 
 /// The progress/commit batch size within a folder (Java `uploadFolder` batchSize).

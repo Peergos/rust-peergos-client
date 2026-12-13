@@ -4146,6 +4146,140 @@ async fn interrupted_upload_can_be_completed() {
     ctx.get_home().await.unwrap().upload("a.bin", &data).await.unwrap();
 }
 
+/// A connection that holds back the `nth` commit from now until it's told to go on.
+struct CommitPausingPoster {
+    inner: Poster,
+    commits_left: AtomicI64,
+    paused: tokio::sync::Notify,
+    resumed: tokio::sync::Notify,
+}
+
+impl CommitPausingPoster {
+    fn connect(server: &MockServer) -> (Arc<CommitPausingPoster>, Poster, Store, Mut) {
+        let connection = Arc::new(CommitPausingPoster {
+            inner: server.poster(),
+            commits_left: AtomicI64::new(0),
+            paused: tokio::sync::Notify::new(),
+            resumed: tokio::sync::Notify::new(),
+        });
+        let poster: Poster = connection.clone();
+        let store: Store = Arc::new(peergos_core::HttpStorage::new(poster.clone(), true));
+        let mutable: Mut = Arc::new(peergos_core::mutable::HttpMutablePointers::new(poster.clone()));
+        (connection, poster, store, mutable)
+    }
+
+    fn pause_at_commit(&self, nth: i64) {
+        self.commits_left.store(nth, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpPoster for CommitPausingPoster {
+    async fn get(&self, url: &str) -> peergos_core::Result<Vec<u8>> {
+        self.inner.get(url).await
+    }
+    async fn post(&self, url: &str, payload: Vec<u8>, unzip: bool, timeout_ms: i32) -> peergos_core::Result<Vec<u8>> {
+        let is_commit = url.contains("mutable/setPointer") || url.contains("bulk/commit");
+        if is_commit && self.commits_left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.paused.notify_one();
+            self.resumed.notified().await;
+        }
+        self.inner.post(url, payload, unzip, timeout_ms).await
+    }
+    async fn put(&self, url: &str, body: Vec<u8>, headers: Vec<(String, String)>) -> peergos_core::Result<Vec<u8>> {
+        self.inner.put(url, body, headers).await
+    }
+}
+
+/// Alice, with a folder `space` in its own writing space, and another of her devices.
+async fn alice_with_a_space_and_another_device() -> (MockServer, Arc<CommitPausingPoster>, UserContext, UserContext) {
+    let server = MockServer::new();
+    let (connection, poster, store, mutable) = CommitPausingPoster::connect(&server);
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("space").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "space", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    let (other_poster, other_store, other_mutable) = server.connect();
+    let other = UserContext::from_session(ctx.user().unwrap().clone(), other_poster, other_store, other_mutable);
+    (server, connection, ctx, other)
+}
+
+/// Run `upload`, having the other device upload a file just before the upload's `nth` commit.
+/// That changes where upload records are kept, so that commit conflicts with it.
+async fn upload_with_another_at<T>(
+    connection: &CommitPausingPoster,
+    other: &UserContext,
+    nth: i64,
+    upload: impl std::future::Future<Output = T>,
+) -> T {
+    connection.pause_at_commit(nth);
+    tokio::pin!(upload);
+    tokio::select! {
+        _ = &mut upload => panic!("the upload finished before its commit {nth}"),
+        () = connection.paused.notified() => {}
+    }
+    let data = test_data(peergos_fs::LEGACY_CHUNK_SIZE + 1000);
+    other.get_home().await.unwrap().upload("other.bin", &data).await.unwrap();
+    connection.resumed.notify_one();
+    upload.await
+}
+
+/// None of these files is there along with its record of a failed upload, or cleaning up failed
+/// uploads would delete what's in a file that's there.
+async fn assert_no_file_has_a_record(ctx: &UserContext, paths: &[&str]) {
+    let records = ctx.list_open_transactions().await.unwrap();
+    for path in paths {
+        let name = path.rsplit('/').next().unwrap();
+        let file_exists = ctx.get_by_path(path).await.unwrap().is_some();
+        let record_exists = records.iter().any(|t| t.path.rsplit('/').next() == Some(name));
+        assert!(!(file_exists && record_exists), "{path} is there, and so is its record of a failed upload");
+    }
+}
+
+/// An upload into a folder in its own writing space conflicts with one from another device as
+/// it's finished.
+#[tokio::test]
+async fn upload_finished_while_another_device_uploads() {
+    let (_server, connection, ctx, other) = alice_with_a_space_and_another_device().await;
+    let space = ctx.get_by_path("space").await.unwrap().unwrap();
+    let data = test_data(peergos_fs::LEGACY_CHUNK_SIZE + 1000);
+    let _ = upload_with_another_at(&connection, &other, UPLOAD_COMMITS, space.upload("a.bin", &data)).await;
+    assert_no_file_has_a_record(&ctx, &["space/a.bin"]).await;
+}
+
+/// A folder upload saves each time its buffer is full, and at the end. Here a file's record is
+/// saved when the buffer fills, and its last chunk and its link conflict at the end.
+#[tokio::test]
+async fn folder_upload_finished_while_another_device_uploads() {
+    use peergos_fs::{FileUpload, FolderUpload};
+    let (_server, connection, ctx, other) = alice_with_a_space_and_another_device().await;
+    let space = ctx.get_by_path("space").await.unwrap().unwrap();
+    let chunk = peergos_fs::LEGACY_CHUNK_SIZE;
+    let files = vec![FileUpload::from_bytes("a.bin", test_data(4 * chunk + chunk / 2))];
+    let folder = FolderUpload { rel_path: vec!["docs".to_string()], files };
+    let _ = upload_with_another_at(&connection, &other, 2, space.upload_subtree(vec![folder])).await;
+    assert_no_file_has_a_record(&ctx, &["space/docs/a.bin"]).await;
+}
+
+/// As above, but the first file's link conflicts when the buffer fills, as the next file is
+/// uploaded. (A folder's files are uploaded smallest first.)
+#[tokio::test]
+async fn folder_upload_saved_part_way_while_another_device_uploads() {
+    use peergos_fs::{FileUpload, FolderUpload};
+    let (_server, connection, ctx, other) = alice_with_a_space_and_another_device().await;
+    let space = ctx.get_by_path("space").await.unwrap().unwrap();
+    let chunk = peergos_fs::LEGACY_CHUNK_SIZE;
+    let files = vec![
+        FileUpload::from_bytes("a.bin", test_data(4 * chunk)),
+        FileUpload::from_bytes("b.bin", test_data(4 * chunk + chunk / 2)),
+    ];
+    let folder = FolderUpload { rel_path: vec!["docs".to_string()], files };
+    let _ = upload_with_another_at(&connection, &other, 2, space.upload_subtree(vec![folder])).await;
+    assert_no_file_has_a_record(&ctx, &["space/docs/a.bin", "space/docs/b.bin"]).await;
+}
+
 /// A resumed upload keeps the chunk size it was started with, e.g. by a newer client.
 #[tokio::test]
 async fn resumed_upload_keeps_its_chunk_size() {

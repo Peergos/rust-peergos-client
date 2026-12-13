@@ -441,7 +441,9 @@ impl BufferedPointers {
 
     /// Flush the buffer (GC to roots, write blocks, commit pointers) if an
     /// auto-commit context is present, it is safe to commit, and the buffer is full.
-    /// Called after each buffered pointer write.
+    /// Called after each buffered pointer write. That can be part way through an operation
+    /// that changes several writers, so like Java's `maybeCommit` it fails with nothing saved
+    /// rather than merging each writer's updates in turn.
     async fn maybe_auto_commit(&self, owner: &PublicKeyHash) -> Result<()> {
         let auto = match &self.auto {
             Some(a) => a,
@@ -453,7 +455,7 @@ impl BufferedPointers {
         if self.roots().is_empty() {
             return Ok(());
         }
-        flush(&auto.blocks, self, owner, false).await
+        flush(&auto.blocks, self, owner, true).await
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1024,10 +1026,11 @@ impl BufferedNetwork {
         self.safe_to_commit.store(true, Ordering::SeqCst);
     }
 
-    /// Commit only when it is both safe and the buffer is full (`maybeCommit`).
+    /// Commit only when it is both safe and the buffer is full (`maybeCommit`). Like the
+    /// automatic commit, this is atomic, as it can come part way through an operation.
     pub async fn maybe_commit(&self, owner: &PublicKeyHash) -> Result<bool> {
         if self.safe_to_commit.load(Ordering::SeqCst) && self.is_full() {
-            self.commit(owner).await?;
+            self.commit_atomically(owner).await?;
             return Ok(true);
         }
         Ok(false)
