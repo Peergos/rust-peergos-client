@@ -4751,3 +4751,28 @@ async fn shared_with_records_follow_renames_and_moves() {
     assert!(state("w/papers").await.read_shares().get("a.txt").is_none());
     assert!(state("").await.read_shares().get("a.txt").is_none());
 }
+
+/// A folder moved into another writing space and back, keeping its keys, shows what it has now,
+/// not what it had before it left.
+#[tokio::test]
+async fn folder_moved_back_into_a_writing_space() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    let ctx = sign_up("alice", "apw", &poster, &store, &mutable).await;
+    let home = ctx.get_home().await.unwrap();
+    home.mkdir("space").await.unwrap();
+    peergos_fs::move_dir_to_own_writer(home.capability(), "space", home.signer().cloned(), None, store.clone(), mutable.as_ref())
+        .await
+        .unwrap();
+    home.mkdir("x").await.unwrap().mkdir("y").await.unwrap();
+
+    let space = ctx.get_by_path("space").await.unwrap().unwrap();
+    ctx.get_home().await.unwrap().move_child("x", &space, true).await.unwrap();
+    ctx.get_by_path("space/x/y").await.unwrap().unwrap().mkdir("new").await.unwrap();
+    let space = ctx.get_by_path("space").await.unwrap().unwrap();
+    space.move_child("x", &ctx.get_home().await.unwrap(), true).await.unwrap();
+
+    let fresh = UserContext::from_session(ctx.user().unwrap().clone(), poster.clone(), store.clone(), mutable.clone());
+    assert!(fresh.get_by_path("x/y/new").await.unwrap().is_some(), "it was lost in the move");
+    assert!(ctx.get_by_path("x/y/new").await.unwrap().is_some(), "this session shows what x/y had before");
+}

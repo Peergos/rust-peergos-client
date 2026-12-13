@@ -653,6 +653,7 @@ impl FileWrapper {
             .await?
             .into_iter()
             .find(|e| e.name == name);
+        let old_writer = entry.as_ref().map(|e| e.cap.writer.clone());
         let moved = crate::move_to(&self.cap, name, &target.cap, keep_access, self.signer.clone(), self.mirror_bat.as_ref(), self.store.clone(), self.mutable.as_ref())
             .await?;
         if let (Some(s), Some(entry)) = (&self.sharing, entry) {
@@ -679,7 +680,12 @@ impl FileWrapper {
             src_changed.push(k);
         }
         self.migrate_cache(src_prior, &src_changed).await;
-        target.migrate_cache(dst_prior, &[&target.cap.map_key]).await;
+        // A move into another writing space keeps the moved items' keys, so the target's
+        // cache can hold what was at them when they last left it. Its cache starts afresh
+        // instead. (Java has no such entries, as it updates the cache for each node it writes.)
+        if old_writer.as_ref() == Some(&moved.writer) {
+            target.migrate_cache(dst_prior, &[&target.cap.map_key]).await;
+        }
         Ok(moved)
     }
 
