@@ -89,12 +89,20 @@ impl<'a> Rotation<'a> {
         fetch_chunk_node(champ, cap, &cap.map_key, &cap.bat, self.store.as_ref()).await
     }
 
-    /// A new writer owned by `parent` (`initAndAuthoriseSigner`).
+    /// A new writer owned by `parent` (`initAndAuthoriseSigner`). This isn't buffered if it
+    /// doesn't have to be: a large commit is sent in several calls, and the server only
+    /// takes the early ones from writers it already knows. The writer starts out empty, so
+    /// if the rotation then fails, nothing has been lost.
     pub(crate) async fn new_writer(&mut self, parent: &SigningPrivateKeyAndPublicHash) -> Result<SigningPrivateKeyAndPublicHash> {
+        let unbuffered = self.store.unbuffered().zip(self.mutable.unbuffered());
+        let (store, mutable) = match &unbuffered {
+            Some((store, mutable)) => (store, mutable.as_ref()),
+            None => (self.store, self.mutable),
+        };
         let pair = SigningKeyPair::random_writer()?;
-        let hash = put_signing_key(self.store.as_ref(), &self.owner, parent, &pair.public, &self.tid).await?;
+        let hash = put_signing_key(store.as_ref(), &self.owner, parent, &pair.public, &self.tid).await?;
         let signer = SigningPrivateKeyAndPublicHash::new(hash, pair.secret);
-        writing_space::init_writer(&self.owner, parent, &signer, self.store, self.mutable, &self.tid).await?;
+        writing_space::init_writer(&self.owner, parent, &signer, store, mutable, &self.tid).await?;
         Ok(signer)
     }
 

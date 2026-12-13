@@ -233,6 +233,11 @@ pub trait ContentAddressedStorage: Send + Sync {
     async fn bulk_commit(&self, _owner: &PublicKeyHash, _commit: &crate::bulk::BulkCommit) -> Result<Vec<Cid>> {
         Err(Error::Protocol("Unimplemented call!".into()))
     }
+
+    /// If writes are buffered, what they'll be committed to.
+    fn unbuffered(&self) -> Option<Arc<dyn ContentAddressedStorage>> {
+        None
+    }
 }
 
 /// Walk the champ under `root` locally, collecting the blocks on each cap's path

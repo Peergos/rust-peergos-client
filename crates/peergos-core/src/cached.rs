@@ -39,10 +39,6 @@ impl CachedMutablePointers {
     pub fn with_ttl(inner: Arc<dyn MutablePointers>, ttl: Duration) -> CachedMutablePointers {
         CachedMutablePointers { inner, ttl, cache: Mutex::new(HashMap::new()) }
     }
-
-    fn invalidate(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) {
-        self.cache.lock().unwrap().remove(&(owner.clone(), writer.clone()));
-    }
 }
 
 #[async_trait]
@@ -79,6 +75,11 @@ impl MutablePointers for CachedMutablePointers {
         let val = self.inner.get_pointer(owner, writer).await?;
         self.cache.lock().unwrap().insert(key, (Instant::now(), val.clone()));
         Ok(val)
+    }
+
+    fn invalidate(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) {
+        self.cache.lock().unwrap().remove(&(owner.clone(), writer.clone()));
+        self.inner.invalidate(owner, writer);
     }
     // get_pointer_target / set_pointer_update use the trait defaults, which call
     // our cached get_pointer / invalidating set_pointer.
