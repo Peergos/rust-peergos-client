@@ -910,6 +910,25 @@ pub async fn get_friends(
     store: Arc<dyn ContentAddressedStorage>,
     mutable: &dyn MutablePointers,
 ) -> Result<Vec<EntryPoint>> {
+    friend_entries(user, None, store, mutable).await
+}
+
+/// As [`get_friends`], following friends who have replaced their identity.
+pub async fn get_current_friends(
+    user: &LoggedInUser,
+    poster: &dyn HttpPoster,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Vec<EntryPoint>> {
+    friend_entries(user, Some(poster), store, mutable).await
+}
+
+async fn friend_entries(
+    user: &LoggedInUser,
+    poster: Option<&dyn HttpPoster>,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<Vec<EntryPoint>> {
     let home = user.home().ok_or_else(|| Error::Protocol("no home directory".into()))?;
     let file = list_directory(home, store.clone(), mutable)
         .await?
@@ -929,13 +948,34 @@ pub async fn get_friends(
         }
         offset += consumed;
     }
-    // a friend who moved to hybrid writers left a link where our sharing folder was
     for e in entries.iter_mut() {
+        if let Some(poster) = poster {
+            use_current_owner(e, poster, &store, mutable).await;
+        }
+        // a friend who moved to hybrid writers left a link where our sharing folder was
         if let Some(target) = follow_link(&e.pointer, &store, mutable).await {
             e.pointer = target;
         }
     }
     Ok(entries)
+}
+
+/// A friend may have replaced their identity since we got their entry point: if it can't be
+/// retrieved, name their current one as its owner (`NetworkAccess.getLatestEntryPoint`).
+async fn use_current_owner(
+    entry: &mut EntryPoint,
+    poster: &dyn HttpPoster,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) {
+    if crate::retrieve_file_metadata(&entry.pointer, store.clone(), mutable).await.is_ok() {
+        return;
+    }
+    match crate::login::get_public_key_hash(poster, &entry.owner_name).await {
+        Ok(Some(current)) => entry.pointer.owner = current,
+        Ok(None) => {}
+        Err(e) => log::info!("Couldn't look up the identity of {}: {e}", entry.owner_name),
+    }
 }
 
 /// Where `cap` leads, if it is a link node.
@@ -2107,6 +2147,18 @@ impl SharedWithState {
     }
 }
 
+/// The names of our sharing dirs, for followers and groups. A follower part way through
+/// removal has none left, but can still be recorded on items shared with them until their
+/// caps are revoked, so sending shares again skips them: it would make them a new one.
+pub(crate) async fn sharing_dir_names(
+    user: &LoggedInUser,
+    store: Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<BTreeSet<String>> {
+    let sharing = sharing_folder(user, store.clone(), mutable).await?;
+    Ok(list_directory(&sharing, store, mutable).await?.into_iter().map(|e| e.name).collect())
+}
+
 /// Send the read and write shares of everything below home-relative `path`, and
 /// with `include_path` of `path` itself, again with the caps they have now: after a
 /// rotation, nested writing spaces may have new signers too
@@ -2121,19 +2173,24 @@ async fn reshare_below(
     let path = path.trim_matches('/');
     let prefix = format!("{path}/");
     let wanted = |full: &str| full.starts_with(&prefix) || (include_path && full == path);
+    let mut recipients: Option<BTreeSet<String>> = None;
     for (dir, state) in get_all_shares(user, store.clone(), mutable).await? {
         let names: Vec<&String> = state.read_shares().keys().chain(state.write_shares().keys()).collect();
         if !names.iter().any(|n| wanted(&join_path(&dir, n))) {
             continue;
         }
         let Some(dir_cap) = resolve_home_path(user, &dir, store.clone(), mutable).await? else { continue };
+        if recipients.is_none() {
+            recipients = Some(sharing_dir_names(user, store.clone(), mutable).await?);
+        }
+        let reachable = |u: &&String| recipients.as_ref().is_some_and(|r| r.contains(*u));
         for (name, readers) in state.read_shares() {
             let full = join_path(&dir, name);
             if !wanted(&full) {
                 continue;
             }
             let Some(cap) = resolve_home_path(user, &full, store.clone(), mutable).await? else { continue };
-            for r in readers {
+            for r in readers.iter().filter(reachable) {
                 share_read_access(user, &full, &cap, r, store.clone(), mutable).await?;
             }
         }
@@ -2141,7 +2198,7 @@ async fn reshare_below(
             if !wanted(&join_path(&dir, name)) {
                 continue;
             }
-            for w in writers {
+            for w in writers.iter().filter(reachable) {
                 share_write_access(user, &dir, &dir_cap, name, w, store.clone(), mutable).await?;
             }
         }
@@ -2297,7 +2354,8 @@ async fn unshare_read_exactly(
     let current: BTreeSet<String> =
         get_shared_with(user, &file_path, Access::Read, store.clone(), mutable).await?.into_iter().collect();
     let revoked: BTreeSet<String> = revoked_users.iter().cloned().collect();
-    let remaining: Vec<String> = current.difference(&revoked).cloned().collect();
+    let recipients = sharing_dir_names(user, store.clone(), mutable).await?;
+    let remaining: Vec<String> = current.difference(&revoked).filter(|u| recipients.contains(*u)).cloned().collect();
 
     // The home writer signs writes into any of our plain subdirectories (a nested
     // parent shares it but carries no signer link of its own).
@@ -2369,7 +2427,8 @@ async fn unshare_write_exactly(
     let cur_readers: BTreeSet<String> =
         get_shared_with(user, &file_path, Access::Read, store.clone(), mutable).await?.into_iter().collect();
     let revoked: BTreeSet<String> = revoked_users.iter().cloned().collect();
-    let remaining_writers: Vec<String> = cur_writers.difference(&revoked).cloned().collect();
+    let recipients = sharing_dir_names(user, store.clone(), mutable).await?;
+    let remaining_writers: Vec<String> = cur_writers.difference(&revoked).filter(|u| recipients.contains(*u)).cloned().collect();
 
     // The home writer signs writes into any of our plain subdirectories.
     let home = user.home().ok_or_else(|| Error::Protocol("no home directory".into()))?;
@@ -2398,7 +2457,7 @@ async fn unshare_write_exactly(
     for w in &remaining_writers {
         append_cap_to_friend(user, w, EDIT_SHARING_FILE, &new_target, store.clone(), mutable).await?;
     }
-    for r in &cur_readers {
+    for r in cur_readers.intersection(&recipients) {
         append_cap_to_friend(user, r, READ_SHARING_FILE, &new_target.read_only(), store.clone(), mutable).await?;
     }
     reshare_below(user, &join_path(parent_path, child_name), false, store, mutable).await?;

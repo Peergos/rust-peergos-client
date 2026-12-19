@@ -10,6 +10,10 @@
 //! written in parallel per writer, and pointer updates are committed with a 3-way
 //! champ-merge fallback on a CAS conflict (see [`crate::champ_merge`]).
 //!
+//! Large raw blocks are written ahead, while they are still buffered, so an upload keeps
+//! sending as it encrypts, and a full buffer commits in the background while the next one
+//! fills.
+//!
 //! Unlike Java this is not built on `NetworkAccess`/`Snapshot`/`Committer`; it is a
 //! transparent decorator that slots into the existing `store` / `mutable` params,
 //! so a caller buffers a batch of operations and calls `commit()` once.
@@ -42,11 +46,38 @@ const MAX_CONCURRENT_BATCH_UPLOADS: usize = 4;
 /// A buffered, not-yet-written block.
 #[derive(Clone)]
 struct BufferedBlock {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     signature: Vec<u8>,
     owner: PublicKeyHash,
     writer: PublicKeyHash,
     is_raw: bool,
+    ahead: Option<WriteAhead>,
+}
+
+impl BufferedBlock {
+    /// Too large to travel inside a bulk commit.
+    fn is_large(&self) -> bool {
+        self.is_raw && self.data.len() >= MAX_SMALL_BLOCK_SIZE
+    }
+}
+
+/// The transaction an owner's blocks are written ahead under, once it has started.
+type LazyTransaction = Arc<tokio::sync::OnceCell<Result<TransactionId>>>;
+
+/// A large block's write, started while it is still buffered.
+#[derive(Clone)]
+struct WriteAhead {
+    tid: LazyTransaction,
+    written: tokio::sync::watch::Receiver<Option<Result<()>>>,
+}
+
+impl WriteAhead {
+    async fn result(mut self) -> Result<()> {
+        match self.written.wait_for(|r| r.is_some()).await {
+            Ok(r) => r.clone().expect("a finished write"),
+            Err(_) => Err(Error::Protocol("a block's write ahead was dropped".into())),
+        }
+    }
 }
 
 /// A small FIFO block read-cache (content-addressed, so eviction only affects hit
@@ -80,10 +111,22 @@ impl BlockCache {
     }
 }
 
-/// A `ContentAddressedStorage` that buffers writes until [`BufferedStorage::commit_blocks`].
+#[derive(Default)]
+struct Blocks {
+    buffered: HashMap<Cid, BufferedBlock>,
+    /// What the commit in progress took. Until the server has them, a reader that goes
+    /// looking would find them in neither place.
+    in_flight: HashMap<Cid, BufferedBlock>,
+}
+
+/// A `ContentAddressedStorage` that buffers writes until [`BufferedNetwork::commit`].
 pub struct BufferedStorage {
     target: Arc<dyn ContentAddressedStorage>,
-    buffer: Mutex<HashMap<Cid, BufferedBlock>>,
+    blocks: Mutex<Blocks>,
+    /// The transaction each owner's large blocks are being written ahead under. The next
+    /// commit takes it over.
+    write_ahead: Mutex<HashMap<PublicKeyHash, LazyTransaction>>,
+    write_ahead_permits: Arc<tokio::sync::Semaphore>,
     cache: Mutex<BlockCache>,
     /// Owners whose server has answered that it has no `bulk/commit`.
     bulk_unsupported: Mutex<HashSet<PublicKeyHash>>,
@@ -93,7 +136,9 @@ impl BufferedStorage {
     pub fn new(target: Arc<dyn ContentAddressedStorage>, read_cache_size: usize) -> BufferedStorage {
         BufferedStorage {
             target,
-            buffer: Mutex::new(HashMap::new()),
+            blocks: Mutex::new(Blocks::default()),
+            write_ahead: Mutex::new(HashMap::new()),
+            write_ahead_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BATCH_UPLOADS)),
             cache: Mutex::new(BlockCache::new(read_cache_size)),
             bulk_unsupported: Mutex::new(HashSet::new()),
         }
@@ -104,182 +149,170 @@ impl BufferedStorage {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buffer.lock().unwrap().is_empty()
+        self.blocks.lock().unwrap().buffered.is_empty()
     }
 
     pub fn has_buffered_block(&self, cid: &Cid) -> bool {
-        self.buffer.lock().unwrap().contains_key(cid)
+        self.local(cid).is_some()
+    }
+
+    /// A block awaiting a commit, or in one that hasn't landed yet.
+    fn local(&self, cid: &Cid) -> Option<Vec<u8>> {
+        let b = self.blocks.lock().unwrap();
+        b.buffered.get(cid).or_else(|| b.in_flight.get(cid)).map(|b| b.data.to_vec())
     }
 
     /// Total buffered bytes (`BufferedStorage.totalSize`).
     pub fn total_size(&self) -> usize {
-        self.buffer.lock().unwrap().values().map(|b| b.data.len()).sum()
+        self.count_and_size().1
     }
 
     fn count_and_size(&self) -> (usize, usize) {
-        let buf = self.buffer.lock().unwrap();
-        (buf.len(), buf.values().map(|b| b.data.len()).sum())
+        let b = self.blocks.lock().unwrap();
+        (b.buffered.len(), b.buffered.values().map(|b| b.data.len()).sum())
     }
 
     pub fn clear(&self) {
-        self.buffer.lock().unwrap().clear();
+        self.blocks.lock().unwrap().buffered.clear();
     }
 
-    /// Assign each of `owner`'s buffered blocks to the first of these roots that
-    /// reaches it (`partitionByRoot`): a commit is only accepted if every block in it
-    /// hangs off the root it signs, so the graph decides, not which writer wrote it.
-    fn partition_by_root(&self, owner: &PublicKeyHash, roots: &[Option<Cid>]) -> Vec<Vec<(Cid, BufferedBlock)>> {
-        let mut claimed: HashSet<Cid> = HashSet::new();
-        let mut parts = Vec::with_capacity(roots.len());
-        for root in roots {
-            let reachable = match root {
-                Some(r) => self.reachable(std::slice::from_ref(r)),
-                None => HashSet::new(),
-            };
-            let buf = self.buffer.lock().unwrap();
-            let mut part = Vec::new();
-            for cid in reachable {
-                if let Some(b) = buf.get(&cid) {
-                    if &b.owner == owner && claimed.insert(cid.clone()) {
-                        part.push((cid, b.clone()));
-                    }
-                }
+    /// Take everything buffered for a commit.
+    fn take(&self) -> HashMap<Cid, BufferedBlock> {
+        let mut b = self.blocks.lock().unwrap();
+        b.in_flight = std::mem::take(&mut b.buffered);
+        b.in_flight.clone()
+    }
+
+    /// A commit has finished. If it failed, what it took is buffered again.
+    fn commit_finished(&self, landed: bool) {
+        let mut b = self.blocks.lock().unwrap();
+        for (cid, block) in std::mem::take(&mut b.in_flight) {
+            if !landed {
+                b.buffered.entry(cid).or_insert(block);
             }
-            parts.push(part);
         }
-        parts
     }
 
-    fn buffer_put(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, signed: Vec<Vec<u8>>, blocks: Vec<Vec<u8>>, is_raw: bool) -> Result<Vec<Cid>> {
+    /// The transaction `owner`'s blocks have been written ahead under, if any. The commit
+    /// taking it closes it, so blocks written ahead from here on go under a new one.
+    fn take_write_ahead(&self, owner: &PublicKeyHash) -> Option<LazyTransaction> {
+        self.write_ahead.lock().unwrap().remove(owner)
+    }
+
+    fn buffer_put(
+        &self,
+        owner: &PublicKeyHash,
+        writer: &PublicKeyHash,
+        signed: Vec<Vec<u8>>,
+        blocks: Vec<Vec<u8>>,
+        is_raw: bool,
+        signer: Option<&SigningPrivateKeyAndPublicHash>,
+    ) -> Result<Vec<Cid>> {
         if signed.len() != blocks.len() {
             return Err(Error::Protocol("blocks/signatures length mismatch".into()));
         }
-        let mut buf = self.buffer.lock().unwrap();
-        let mut cids = Vec::with_capacity(blocks.len());
-        for (block, signature) in blocks.into_iter().zip(signed.into_iter()) {
-            let cid = build_cid(peergos_crypto::hash::sha256(&block), is_raw)?;
-            buf.insert(cid.clone(), BufferedBlock { data: block, signature, owner: owner.clone(), writer: writer.clone(), is_raw });
-            cids.push(cid);
+        let cids = blocks.iter().map(|b| build_cid(peergos_crypto::hash::sha256(b), is_raw)).collect::<Result<Vec<_>>>()?;
+        let entries: Vec<BufferedBlock> = blocks
+            .into_iter()
+            .zip(signed)
+            .map(|(data, signature)| BufferedBlock { data: Arc::new(data), signature, owner: owner.clone(), writer: writer.clone(), is_raw, ahead: None })
+            .collect();
+        let large: Vec<(Cid, BufferedBlock)> =
+            cids.iter().cloned().zip(entries.iter().cloned()).filter(|(_, b)| b.is_large()).collect();
+        let ahead = (!large.is_empty()).then(|| self.start_write_ahead(owner, writer, signer, large));
+        let mut b = self.blocks.lock().unwrap();
+        for (cid, mut block) in cids.iter().cloned().zip(entries) {
+            if block.is_large() {
+                block.ahead = ahead.clone();
+            }
+            b.buffered.insert(cid, block);
         }
         Ok(cids)
     }
 
-    /// The blocks reachable from `roots` that are still buffered (`BufferedStorage.gc`).
-    fn reachable(&self, roots: &[Cid]) -> HashSet<Cid> {
-        let buf = self.buffer.lock().unwrap();
-        let mut keep = HashSet::new();
-        let mut stack: Vec<Cid> = roots.to_vec();
-        while let Some(cid) = stack.pop() {
-            if keep.contains(&cid) {
-                continue;
-            }
-            let block = match buf.get(&cid) {
-                Some(b) => b,
-                None => continue, // already on the server; a boundary of the sub-tree
-            };
-            keep.insert(cid.clone());
-            if !block.is_raw {
-                if let Ok(cbor) = CborObject::from_bytes(&block.data) {
-                    for link in cbor.links() {
-                        if let Ok(c) = Cid::cast(&link) {
-                            stack.push(c);
+    /// Start writing the large blocks, so the commit only has to wait for what is left.
+    fn start_write_ahead(
+        &self,
+        owner: &PublicKeyHash,
+        writer: &PublicKeyHash,
+        signer: Option<&SigningPrivateKeyAndPublicHash>,
+        large: Vec<(Cid, BufferedBlock)>,
+    ) -> WriteAhead {
+        let lazy = self.write_ahead.lock().unwrap().entry(owner.clone()).or_default().clone();
+        let (done, written) = tokio::sync::watch::channel(None);
+        let (target, owner, writer, signer, tid, permits) =
+            (self.target.clone(), owner.clone(), writer.clone(), signer.cloned(), lazy.clone(), self.write_ahead_permits.clone());
+        tokio::spawn(async move {
+            let res: Result<()> = async {
+                let _permit = permits.acquire_owned().await.expect("the semaphore is never closed");
+                let tid = tid.get_or_init(|| target.start_transaction(&owner)).await.clone()?;
+                for batch in large.chunks(MAX_BLOCK_AUTHS) {
+                    let blocks = batch.iter().map(|(_, b)| b.data.to_vec()).collect();
+                    let written = match &signer {
+                        Some(s) => target.put_raw_batch(&owner, s, blocks, &tid).await?,
+                        None => {
+                            let signatures = batch.iter().map(|(_, b)| b.signature.clone()).collect();
+                            target.put_raw(&owner, &writer, signatures, blocks, &tid).await?
                         }
+                    };
+                    if !written.iter().eq(batch.iter().map(|(c, _)| c)) {
+                        return Err(Error::Protocol("Blocks written ahead came back with other hashes".into()));
                     }
                 }
+                Ok(())
             }
-        }
-        keep
+            .await;
+            let _ = done.send(Some(res));
+        });
+        WriteAhead { tid: lazy, written }
     }
+}
 
-    /// GC to the blocks reachable from `roots`, then bulk-write them (in parallel
-    /// per writer / codec) and clear the buffer (`gc` + `commit`).
-    /// Write `owner`'s buffered blocks reachable from `roots` to `owner`'s server,
-    /// leaving other owners' blocks buffered.
-    pub async fn commit_blocks(&self, owner: &PublicKeyHash, roots: &[Cid], tid: &TransactionId) -> Result<()> {
-        let keep: HashSet<Cid> = {
-            let reachable = self.reachable(roots);
-            let buf = self.buffer.lock().unwrap();
-            reachable.into_iter().filter(|c| buf.get(c).is_some_and(|b| &b.owner == owner)).collect()
+/// The blocks reachable from `roots` in `blocks` (`BufferedStorage.gc`).
+fn reachable<'a>(blocks: &HashMap<Cid, BufferedBlock>, roots: impl IntoIterator<Item = &'a Cid>) -> HashSet<Cid> {
+    let mut keep = HashSet::new();
+    let mut stack: Vec<Cid> = roots.into_iter().cloned().collect();
+    while let Some(cid) = stack.pop() {
+        if keep.contains(&cid) {
+            continue;
+        }
+        let block = match blocks.get(&cid) {
+            Some(b) => b,
+            None => continue, // already on the server; a boundary of the sub-tree
         };
-        // Split the surviving blocks per writer into Java's three flush groups
-        // (`BufferedStorage.commit`): cbor, small raw (<100KiB) and (large) raw.
-        let mut cbor: HashMap<PublicKeyHash, Vec<(Vec<u8>, Vec<u8>)>> = HashMap::new();
-        let mut small_raw: HashMap<PublicKeyHash, Vec<(Vec<u8>, Vec<u8>)>> = HashMap::new();
-        let mut large_raw: HashMap<PublicKeyHash, Vec<(Vec<u8>, Vec<u8>)>> = HashMap::new();
-        {
-            let buf = self.buffer.lock().unwrap();
-            for (cid, block) in buf.iter() {
-                if !keep.contains(cid) {
-                    continue;
-                }
-                let group = if !block.is_raw {
-                    &mut cbor
-                } else if block.data.len() < MAX_SMALL_BLOCK_SIZE {
-                    &mut small_raw
-                } else {
-                    &mut large_raw
-                };
-                group.entry(block.writer.clone()).or_default().push((block.signature.clone(), block.data.clone()));
-            }
-        }
-
-        // Turn each group into upload batches. Cbor batches are size-limited
-        // (<=1MiB and <=1000 blocks); raw batches are capped at MAX_BLOCK_AUTHS.
-        let mut batches: Vec<(PublicKeyHash, bool, Vec<Vec<u8>>, Vec<Vec<u8>>)> = Vec::new();
-        for (writer, items) in cbor {
-            let (mut sigs, mut blocks, mut size) = (Vec::new(), Vec::new(), 0usize);
-            for (sig, block) in items {
-                if !blocks.is_empty()
-                    && (size + block.len() > MAX_CBOR_BATCH_SIZE || blocks.len() >= MAX_CBOR_BLOCKS_PER_BATCH)
-                {
-                    batches.push((writer.clone(), false, std::mem::take(&mut sigs), std::mem::take(&mut blocks)));
-                    size = 0;
-                }
-                size += block.len();
-                sigs.push(sig);
-                blocks.push(block);
-            }
-            if !blocks.is_empty() {
-                batches.push((writer, false, sigs, blocks));
-            }
-        }
-        for group in [small_raw, large_raw] {
-            for (writer, items) in group {
-                let (mut sigs, mut blocks) = (Vec::new(), Vec::new());
-                for (sig, block) in items {
-                    sigs.push(sig);
-                    blocks.push(block);
-                    if blocks.len() >= MAX_BLOCK_AUTHS {
-                        batches.push((writer.clone(), true, std::mem::take(&mut sigs), std::mem::take(&mut blocks)));
+        if !block.is_raw {
+            if let Ok(cbor) = CborObject::from_bytes(&block.data) {
+                for link in cbor.links() {
+                    if let Ok(c) = Cid::cast(&link) {
+                        stack.push(c);
                     }
                 }
-                if !blocks.is_empty() {
-                    batches.push((writer, true, sigs, blocks));
-                }
             }
         }
-
-        // Upload the batches with at most MAX_CONCURRENT_BATCH_UPLOADS in flight.
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BATCH_UPLOADS));
-        let mut handles = Vec::new();
-        for (writer, is_raw, sigs, blocks) in batches {
-            let (target, owner, tid, sem) = (self.target.clone(), owner.clone(), tid.clone(), sem.clone());
-            handles.push(tokio::spawn(async move {
-                let _permit = sem.acquire_owned().await.unwrap();
-                if is_raw {
-                    target.put_raw(&owner, &writer, sigs, blocks, &tid).await
-                } else {
-                    target.put(&owner, &writer, sigs, blocks, &tid).await
-                }
-            }));
-        }
-        for h in handles {
-            h.await.map_err(|e| Error::Protocol(format!("block flush task panicked: {e}")))??;
-        }
-        let mut buf = self.buffer.lock().unwrap();
-        buf.retain(|c, _| !keep.contains(c));
-        Ok(())
+        keep.insert(cid);
     }
+    keep
+}
+
+/// Assign each of `owner`'s blocks to the first of these roots that reaches it
+/// (`partitionByRoot`): a commit is only accepted if every block in it hangs off the root
+/// it signs, so the graph decides, not which writer wrote it.
+fn partition_by_root<'a>(
+    blocks: &'a HashMap<Cid, BufferedBlock>,
+    owner: &PublicKeyHash,
+    roots: &[Option<Cid>],
+) -> Vec<Vec<(Cid, &'a BufferedBlock)>> {
+    let mut claimed: HashSet<Cid> = HashSet::new();
+    roots
+        .iter()
+        .map(|root| {
+            reachable(blocks, root)
+                .into_iter()
+                .filter_map(|cid| blocks.get(&cid).map(|b| (cid, b)))
+                .filter(|(cid, b)| &b.owner == owner && claimed.insert(cid.clone()))
+                .collect()
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -308,8 +341,9 @@ impl ContentAddressedStorage for BufferedStorage {
             return Ok(Some(block.get_hash().len() as u64));
         }
         // A buffered block's size is known locally.
-        for (cid, b) in self.buffer.lock().unwrap().iter() {
-            if &cid.multihash == block {
+        {
+            let b = self.blocks.lock().unwrap();
+            if let Some((_, b)) = b.buffered.iter().chain(b.in_flight.iter()).find(|(cid, _)| &cid.multihash == block) {
                 return Ok(Some(b.data.len() as u64));
             }
         }
@@ -327,8 +361,8 @@ impl ContentAddressedStorage for BufferedStorage {
         if hash.multihash.is_identity() {
             return Ok(Some(hash.get_hash().to_vec()));
         }
-        if let Some(b) = self.buffer.lock().unwrap().get(hash) {
-            return Ok(Some(b.data.clone()));
+        if let Some(data) = self.local(hash) {
+            return Ok(Some(data));
         }
         if let Some(cached) = self.cache.lock().unwrap().get(hash) {
             return Ok(Some(cached));
@@ -348,7 +382,7 @@ impl ContentAddressedStorage for BufferedStorage {
         blocks: Vec<Vec<u8>>,
         _tid: &TransactionId,
     ) -> Result<Vec<Cid>> {
-        self.buffer_put(owner, writer, signed_hashes, blocks, false)
+        self.buffer_put(owner, writer, signed_hashes, blocks, false, None)
     }
 
     async fn put_raw(
@@ -359,7 +393,18 @@ impl ContentAddressedStorage for BufferedStorage {
         blocks: Vec<Vec<u8>>,
         _tid: &TransactionId,
     ) -> Result<Vec<Cid>> {
-        self.buffer_put(owner, writer, signed_hashes, blocks, true)
+        self.buffer_put(owner, writer, signed_hashes, blocks, true, None)
+    }
+
+    async fn put_raw_batch(
+        &self,
+        owner: &PublicKeyHash,
+        signer: &SigningPrivateKeyAndPublicHash,
+        blocks: Vec<Vec<u8>>,
+        _tid: &TransactionId,
+    ) -> Result<Vec<Cid>> {
+        let signatures = blocks.iter().map(|b| crate::storage::sign_block(signer, b)).collect::<Result<Vec<_>>>()?;
+        self.buffer_put(owner, &signer.public_key_hash, signatures, blocks, true, Some(signer))
     }
 }
 
@@ -374,9 +419,12 @@ struct WriterUpdate {
     writer: PublicKeyHash,
     update: PointerUpdate,
     signer: SigningPrivateKeyAndPublicHash,
+    id: u64,
+    /// Taken by the commit in progress, so later writes chain from it rather than merge into it.
+    sealed: bool,
 }
 
-/// A `MutablePointers` that buffers updates until [`BufferedPointers::commit_pointers`].
+/// A `MutablePointers` that buffers updates until [`BufferedNetwork::commit`].
 /// Updates are kept in an **ordered list** (write order matters for commit
 /// sequencing); only *consecutive* writes to the same writer are condensed.
 ///
@@ -387,52 +435,42 @@ struct WriterUpdate {
 /// upload (which commits per chunk), not just between files.
 pub struct BufferedPointers {
     target: Arc<dyn MutablePointers>,
-    updates: Mutex<Vec<WriterUpdate>>,
+    updates: Arc<Mutex<Vec<WriterUpdate>>>,
+    next_id: std::sync::atomic::AtomicU64,
     auto: Option<AutoCommit>,
-    /// Bumped whenever buffered updates are committed or dropped, so a
-    /// [`Checkpoint`] taken before then knows the buffer it describes is gone.
-    generation: std::sync::atomic::AtomicU64,
 }
 
 /// The buffered pointer updates at a moment, to discard any made after it.
 #[derive(Clone)]
 pub struct Checkpoint {
-    generation: u64,
-    len: usize,
-    last_target: Option<Option<Cid>>,
+    updates: HashMap<u64, Option<Cid>>,
 }
 
 struct AutoCommit {
-    blocks: Arc<BufferedStorage>,
+    committer: Committer,
     buffer_size: usize,
     safe: Arc<AtomicBool>,
 }
 
 impl BufferedPointers {
     pub fn new(target: Arc<dyn MutablePointers>) -> BufferedPointers {
-        BufferedPointers { target, updates: Mutex::new(Vec::new()), auto: None, generation: Default::default() }
+        BufferedPointers { target, updates: Default::default(), next_id: Default::default(), auto: None }
     }
 
-    /// A buffered-pointers that auto-flushes the shared block buffer once it reaches
+    /// Buffered pointers that flush the buffer `committer` commits once it reaches
     /// `buffer_size` and `safe` is set (used by [`BufferedNetwork`]).
-    pub fn with_auto_commit(
-        target: Arc<dyn MutablePointers>,
-        blocks: Arc<BufferedStorage>,
-        buffer_size: usize,
-        safe: Arc<AtomicBool>,
-    ) -> BufferedPointers {
+    fn with_auto_commit(committer: Committer, buffer_size: usize, safe: Arc<AtomicBool>) -> BufferedPointers {
         BufferedPointers {
-            target,
-            updates: Mutex::new(Vec::new()),
-            auto: Some(AutoCommit { blocks, buffer_size, safe }),
-            generation: Default::default(),
+            target: committer.pointers.clone(),
+            updates: committer.updates.clone(),
+            next_id: Default::default(),
+            auto: Some(AutoCommit { committer, buffer_size, safe }),
         }
     }
 
-    /// Flush the buffer (GC to roots, write blocks, commit pointers) if an
-    /// auto-commit context is present, it is safe to commit, and the buffer is full.
-    /// Called after each buffered pointer write.
-    async fn maybe_auto_commit(&self, owner: &PublicKeyHash) -> Result<()> {
+    /// Commit the buffer if an auto-commit context is present, it is safe to commit, and
+    /// the buffer is full. Called after each buffered pointer write.
+    async fn maybe_auto_commit(&self) -> Result<()> {
         let auto = match &self.auto {
             Some(a) => a,
             None => return Ok(()),
@@ -440,13 +478,13 @@ impl BufferedPointers {
         if !auto.safe.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if auto.blocks.total_size() < auto.buffer_size && !self.creates_writer_and_nears_one_call(&auto.blocks) {
-            return Ok(());
+        if self.creates_writer_and_nears_one_call(&auto.committer.blocks) {
+            return auto.committer.commit().await;
         }
-        if self.roots().is_empty() {
-            return Ok(());
+        if auto.committer.blocks.total_size() >= auto.buffer_size {
+            return auto.committer.commit_in_background().await;
         }
-        flush(&auto.blocks, self, owner).await
+        Ok(())
     }
 
     /// The server only takes a new writer's blocks in the call carrying the update that
@@ -459,13 +497,17 @@ impl BufferedPointers {
         if !near(count, size) {
             return false;
         }
-        if !self.updates.lock().unwrap().iter().any(|w| w.update.original.is_none()) {
-            return false;
-        }
+        let roots: Vec<Cid> = {
+            let updates = self.updates.lock().unwrap();
+            if !updates.iter().any(|w| !w.sealed && w.update.original.is_none()) {
+                return false;
+            }
+            updates.iter().filter_map(|w| w.update.updated.clone()).collect()
+        };
         // most of the buffer is usually blocks later writes replaced, which a commit drops
-        let reachable = blocks.reachable(&self.roots());
-        let buf = blocks.buffer.lock().unwrap();
-        let size = reachable.iter().filter_map(|c| buf.get(c)).map(|b| b.data.len()).sum();
+        let b = blocks.blocks.lock().unwrap();
+        let reachable = reachable(&b.buffered, &roots);
+        let size = reachable.iter().filter_map(|c| b.buffered.get(c)).map(|b| b.data.len()).sum();
         near(reachable.len(), size)
     }
 
@@ -475,114 +517,23 @@ impl BufferedPointers {
 
     pub fn clear(&self) {
         self.updates.lock().unwrap().clear();
-        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn checkpoint(&self) -> Checkpoint {
-        let list = self.updates.lock().unwrap();
-        Checkpoint {
-            generation: self.generation.load(Ordering::SeqCst),
-            len: list.len(),
-            last_target: list.last().map(|w| w.update.updated.clone()),
-        }
+        Checkpoint { updates: self.updates.lock().unwrap().iter().map(|w| (w.id, w.update.updated.clone())).collect() }
     }
 
-    /// Discard the updates buffered since `cp`. If they were committed part way, by
-    /// an automatic flush, only what is still buffered can be discarded.
-    pub fn rollback(&self, cp: &Checkpoint) {
-        let mut list = self.updates.lock().unwrap();
-        if self.generation.load(Ordering::SeqCst) != cp.generation {
-            list.clear();
-            return;
-        }
-        list.truncate(cp.len);
-        // the last entry may have been advanced in place by a later write to its writer
-        if let (Some(last), Some(target)) = (list.last_mut(), &cp.last_target) {
-            last.update.updated = target.clone();
-        }
-    }
-
-    /// The new WriterData roots pointed at by the buffered updates, in order (for GC).
-    pub fn roots(&self) -> Vec<Cid> {
-        self.updates.lock().unwrap().iter().filter_map(|w| w.update.updated.clone()).collect()
-    }
-
-    /// The roots of `owner`'s buffered updates.
-    pub fn roots_for(&self, owner: &PublicKeyHash) -> Vec<Cid> {
-        self.updates.lock().unwrap().iter().filter(|w| &w.owner == owner).filter_map(|w| w.update.updated.clone()).collect()
-    }
-
-    /// The owners with buffered updates, in the order first written. One operation
-    /// can write to several owners' spaces, e.g. uploading a large file into a folder
-    /// shared with us also writes the upload transaction to our own space.
-    pub fn owners(&self) -> Vec<PublicKeyHash> {
-        let mut res: Vec<PublicKeyHash> = Vec::new();
-        for w in self.updates.lock().unwrap().iter() {
-            if !res.contains(&w.owner) {
-                res.push(w.owner.clone());
+    /// Discard the updates buffered since `cp`. If some were committed part way, by an
+    /// automatic flush, only what is still buffered can be discarded.
+    fn rollback(&self, cp: &Checkpoint) {
+        self.updates.lock().unwrap().retain_mut(|w| match cp.updates.get(&w.id) {
+            Some(updated) => {
+                // a later write to the same writer may have advanced it in place
+                w.update.updated = updated.clone();
+                true
             }
-        }
-        res
-    }
-
-    fn writes_for(&self, owner: &PublicKeyHash) -> Vec<WriterUpdate> {
-        self.updates.lock().unwrap().iter().filter(|w| &w.owner == owner).cloned().collect()
-    }
-
-    fn drop_owner(&self, owner: &PublicKeyHash) {
-        self.updates.lock().unwrap().retain(|w| &w.owner != owner);
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Commit `owner`'s buffered pointer updates in order, resolving any CAS conflict
-    /// per writer via a 3-way champ merge. Sequential commit preserves the write
-    /// order (needed so a parent pointer commits before a dependent child's).
-    pub async fn commit_pointers(
-        &self,
-        owner: &PublicKeyHash,
-        blocks: &BufferedStorage,
-        tid: &TransactionId,
-    ) -> Result<()> {
-        let writes: Vec<WriterUpdate> =
-            self.updates.lock().unwrap().iter().filter(|w| &w.owner == owner).cloned().collect();
-        for w in &writes {
-            self.commit_one_with_merge(owner, w, blocks, tid).await?;
-        }
-        self.updates.lock().unwrap().retain(|w| &w.owner != owner);
-        Ok(())
-    }
-
-    /// Commit one writer's pointer, merging on a CAS conflict
-    /// (`commitPointerWithMerge`).
-    async fn commit_one_with_merge(
-        &self,
-        owner: &PublicKeyHash,
-        w: &WriterUpdate,
-        blocks: &BufferedStorage,
-        tid: &TransactionId,
-    ) -> Result<()> {
-        if self.target.set_pointer_update(owner, &w.signer, &w.update).await.unwrap_or(false) {
-            return Ok(());
-        }
-        // Find where the server actually is now.
-        let remote = self.target.get_pointer_target(owner, &w.writer, blocks.target().as_ref()).await?;
-        if remote.updated == w.update.updated {
-            return Ok(()); // already there
-        }
-        let (base, ours, theirs) = match (&w.update.original, &w.update.updated, &remote.updated) {
-            (Some(b), Some(o), Some(t)) => (b.clone(), o.clone(), t.clone()),
-            _ => return Err(Error::Protocol("pointer CAS conflict with no mergeable roots".into())),
-        };
-        // 3-way merge the writer's champ tree and re-point at the merge. By now the
-        // buffered blocks (including `ours`) have been flushed to the target.
-        let merged_wd = champ_merge::merge_writer_data(owner, &w.signer, &base, &ours, &theirs, blocks.target(), tid).await?;
-        let merged_root = crate::storage::put_block_signed(blocks.target().as_ref(), owner, &w.signer, merged_wd, tid).await?;
-        let seq = remote.sequence.map(|s| s + 1);
-        let resolved = PointerUpdate::new(remote.updated.clone(), Some(merged_root), seq);
-        if !self.target.set_pointer_update(owner, &w.signer, &resolved).await? {
-            return Err(Error::Protocol("pointer commit rejected after merge".into()));
-        }
-        Ok(())
+            None => false,
+        });
     }
 }
 
@@ -616,7 +567,7 @@ impl MutablePointers for BufferedPointers {
         {
             let mut list = self.updates.lock().unwrap();
             match list.last_mut() {
-                Some(last) if last.writer == writer.public_key_hash && &last.owner == owner => {
+                Some(last) if last.writer == writer.public_key_hash && &last.owner == owner && !last.sealed => {
                     last.update.updated = update.updated.clone()
                 }
                 _ => list.push(WriterUpdate {
@@ -624,11 +575,13 @@ impl MutablePointers for BufferedPointers {
                     writer: writer.public_key_hash.clone(),
                     update: update.clone(),
                     signer: writer.clone(),
+                    id: self.next_id.fetch_add(1, Ordering::SeqCst),
+                    sealed: false,
                 }),
             }
         }
         // Auto-flush at the buffer threshold (Java's committer → maybeCommit).
-        self.maybe_auto_commit(owner).await?;
+        self.maybe_auto_commit().await?;
         Ok(true)
     }
 
@@ -647,37 +600,246 @@ impl MutablePointers for BufferedPointers {
     }
 }
 
-/// Commit every owner's buffered writes, one owner and transaction at a time, then
-/// drop whatever the commits did not reach.
-async fn flush(blocks: &BufferedStorage, pointers: &BufferedPointers, default_owner: &PublicKeyHash) -> Result<()> {
-    let mut owners = pointers.owners();
-    if owners.is_empty() {
-        owners.push(default_owner.clone());
+/// Commits the buffer, one commit at a time, in order.
+#[derive(Clone)]
+struct Committer {
+    blocks: Arc<BufferedStorage>,
+    pointers: Arc<dyn MutablePointers>,
+    updates: Arc<Mutex<Vec<WriterUpdate>>>,
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Why a background commit failed. The next commit fails with it, as the writes after
+    /// it built on it.
+    background_failure: Arc<Mutex<Option<Error>>>,
+}
+
+/// What a commit took from the buffer.
+struct Taken {
+    blocks: HashMap<Cid, BufferedBlock>,
+    /// Each owner's updates, the owners in the order first written. One operation can write
+    /// to several owners' spaces, e.g. uploading a large file into a folder shared with us
+    /// also writes the upload transaction to our own space.
+    owners: Vec<(PublicKeyHash, Vec<WriterUpdate>, Option<LazyTransaction>)>,
+}
+
+impl Committer {
+    /// Wait for the commit in progress, if any, to finish.
+    async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.turn.clone().lock_owned().await
     }
-    for owner in owners {
-        if !blocks.bulk_unsupported.lock().unwrap().contains(&owner) {
-            match bulk_commit_owner(blocks, pointers, &owner).await {
-                Ok(()) => {
-                    pointers.drop_owner(&owner);
-                    continue;
-                }
+
+    /// Start a commit in a task of its own, so it finishes even if the caller goes away.
+    async fn start(&self, in_background: bool) -> Result<tokio::task::JoinHandle<Result<()>>> {
+        let turn = self.turn().await;
+        if let Some(e) = self.background_failure.lock().unwrap().take() {
+            return Err(e);
+        }
+        let taken = self.take();
+        let committer = self.clone();
+        Ok(tokio::spawn(async move {
+            let res = committer.commit_taken(taken).await;
+            if let (true, Err(e)) = (in_background, &res) {
+                *committer.background_failure.lock().unwrap() = Some(e.clone());
+            }
+            drop(turn);
+            res
+        }))
+    }
+
+    async fn commit(&self) -> Result<()> {
+        self.start(false).await?.await.map_err(|e| Error::Protocol(format!("commit task panicked: {e}")))?
+    }
+
+    /// Returns once this commit has started, after any earlier one has finished.
+    async fn commit_in_background(&self) -> Result<()> {
+        self.start(true).await.map(|_| ())
+    }
+
+    fn take(&self) -> Taken {
+        let mut updates = self.updates.lock().unwrap();
+        let blocks = self.blocks.take();
+        let mut owners: Vec<(PublicKeyHash, Vec<WriterUpdate>, Option<LazyTransaction>)> = Vec::new();
+        for w in updates.iter_mut() {
+            w.sealed = true;
+            match owners.iter_mut().find(|(o, _, _)| *o == w.owner) {
+                Some((_, writes, _)) => writes.push(w.clone()),
+                None => owners.push((w.owner.clone(), vec![w.clone()], self.blocks.take_write_ahead(&w.owner))),
+            }
+        }
+        Taken { blocks, owners }
+    }
+
+    /// Commit each owner's writes, one owner and transaction at a time. If one fails, what
+    /// hasn't landed is buffered again.
+    async fn commit_taken(&self, taken: Taken) -> Result<()> {
+        let mut res = Ok(());
+        for (owner, writes, ahead) in &taken.owners {
+            res = commit_owner(&self.blocks, self.pointers.as_ref(), owner, writes, &taken.blocks, ahead.as_ref()).await;
+            if res.is_err() {
+                break;
+            }
+            let landed: HashSet<u64> = writes.iter().map(|w| w.id).collect();
+            self.updates.lock().unwrap().retain(|w| !landed.contains(&w.id));
+        }
+        for w in self.updates.lock().unwrap().iter_mut() {
+            w.sealed = false;
+        }
+        self.blocks.commit_finished(res.is_ok());
+        res
+    }
+}
+
+/// Commit one owner's writes in one `bulk/commit` where its server has that, or with the
+/// older calls, which also resolve a compare-and-swap conflict by merging.
+async fn commit_owner(
+    storage: &BufferedStorage,
+    pointers: &dyn MutablePointers,
+    owner: &PublicKeyHash,
+    writes: &[WriterUpdate],
+    blocks: &HashMap<Cid, BufferedBlock>,
+    ahead: Option<&LazyTransaction>,
+) -> Result<()> {
+    let target = storage.target();
+    let roots: Vec<Option<Cid>> = writes.iter().map(|w| w.update.updated.clone()).collect();
+    let parts = partition_by_root(blocks, owner, &roots);
+    let ahead = match ahead {
+        Some(t) => t.get_or_init(|| target.start_transaction(owner)).await.clone().ok(),
+        None => None,
+    };
+    let needs_tid = parts.iter().flatten().any(|(_, b)| b.is_large());
+    let tid = match ahead {
+        Some(t) => Some(t),
+        None if needs_tid => Some(target.start_transaction(owner).await?),
+        None => None,
+    };
+    let signers = Signers { writes };
+
+    let result = async {
+        let mut pre_written = Vec::with_capacity(writes.len());
+        for (w, part) in writes.iter().zip(&parts) {
+            pre_written.push(match &tid {
+                Some(t) => pre_write(&target, owner, &signers, &w.signer, part, t).await?,
+                None => Vec::new(),
+            });
+        }
+        if !storage.bulk_unsupported.lock().unwrap().contains(owner) {
+            match bulk_commit_owner(&target, owner, &signers, &parts, &pre_written, tid.clone(), &roots).await {
+                Ok(()) => return Ok(true),
                 // a server that predates the call: use the old endpoints for this owner from now on
                 Err(e) if bulk::is_unimplemented(&e) => {
-                    blocks.bulk_unsupported.lock().unwrap().insert(owner.clone());
+                    storage.bulk_unsupported.lock().unwrap().insert(owner.clone());
                 }
                 // nothing was applied; the old path resolves the conflict with a merge
                 Err(e) if bulk::is_pointer_cas_failure(&e) => {}
                 Err(e) => return Err(e),
             }
         }
-        let roots = pointers.roots_for(&owner);
-        let tid = blocks.target().start_transaction(&owner).await?;
-        blocks.commit_blocks(&owner, &roots, &tid).await?;
-        pointers.commit_pointers(&owner, blocks, &tid).await?;
-        blocks.target().close_transaction(&owner, &tid).await?;
+        let started = match &tid {
+            Some(t) => t.clone(),
+            None => target.start_transaction(owner).await?,
+        };
+        let res = async {
+            write_blocks(&target, owner, &parts, &started).await?;
+            for w in writes {
+                commit_pointer_with_merge(pointers, &target, owner, w, &started).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if tid.is_none() {
+            let _ = target.close_transaction(owner, &started).await;
+        }
+        res.map(|_| false)
     }
-    blocks.clear();
-    pointers.clear();
+    .await;
+    // a bulk commit closes the transaction it names
+    if let (Some(t), false) = (&tid, matches!(result, Ok(true))) {
+        let _ = target.close_transaction(owner, t).await;
+    }
+    result.map(|_| ())
+}
+
+/// Write the blocks that fit in a bulk commit one batch at a time, for a server without
+/// that call: cbor, then raw.
+async fn write_blocks(
+    target: &Arc<dyn ContentAddressedStorage>,
+    owner: &PublicKeyHash,
+    parts: &[Vec<(Cid, &BufferedBlock)>],
+    tid: &TransactionId,
+) -> Result<()> {
+    let mut groups: HashMap<(PublicKeyHash, bool), Vec<&BufferedBlock>> = HashMap::new();
+    for (_, b) in parts.iter().flatten().filter(|(_, b)| !b.is_large()) {
+        groups.entry((b.writer.clone(), b.is_raw)).or_default().push(b);
+    }
+    // Cbor batches are size-limited (<=1MiB and <=1000 blocks); raw ones are capped at MAX_BLOCK_AUTHS.
+    let mut batches: Vec<(PublicKeyHash, bool, Vec<Vec<u8>>, Vec<Vec<u8>>)> = Vec::new();
+    for ((writer, is_raw), items) in groups {
+        let (mut sigs, mut blocks, mut size) = (Vec::new(), Vec::new(), 0usize);
+        for b in items {
+            let full = if is_raw {
+                blocks.len() >= MAX_BLOCK_AUTHS
+            } else {
+                size + b.data.len() > MAX_CBOR_BATCH_SIZE || blocks.len() >= MAX_CBOR_BLOCKS_PER_BATCH
+            };
+            if full && !blocks.is_empty() {
+                batches.push((writer.clone(), is_raw, std::mem::take(&mut sigs), std::mem::take(&mut blocks)));
+                size = 0;
+            }
+            size += b.data.len();
+            sigs.push(b.signature.clone());
+            blocks.push(b.data.to_vec());
+        }
+        batches.push((writer, is_raw, sigs, blocks));
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BATCH_UPLOADS));
+    let mut handles = Vec::new();
+    for (writer, is_raw, sigs, blocks) in batches {
+        let (target, owner, tid, sem) = (target.clone(), owner.clone(), tid.clone(), sem.clone());
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.unwrap();
+            if is_raw {
+                target.put_raw(&owner, &writer, sigs, blocks, &tid).await
+            } else {
+                target.put(&owner, &writer, sigs, blocks, &tid).await
+            }
+        }));
+    }
+    for h in handles {
+        h.await.map_err(|e| Error::Protocol(format!("block flush task panicked: {e}")))??;
+    }
+    Ok(())
+}
+
+/// Commit one writer's pointer, resolving a CAS conflict with a 3-way champ merge
+/// (`commitPointerWithMerge`).
+async fn commit_pointer_with_merge(
+    pointers: &dyn MutablePointers,
+    target: &Arc<dyn ContentAddressedStorage>,
+    owner: &PublicKeyHash,
+    w: &WriterUpdate,
+    tid: &TransactionId,
+) -> Result<()> {
+    if pointers.set_pointer_update(owner, &w.signer, &w.update).await.unwrap_or(false) {
+        return Ok(());
+    }
+    // Find where the server actually is now.
+    let remote = pointers.get_pointer_target(owner, &w.writer, target.as_ref()).await?;
+    if remote.updated == w.update.updated {
+        return Ok(()); // already there
+    }
+    let (base, ours, theirs) = match (&w.update.original, &w.update.updated, &remote.updated) {
+        (Some(b), Some(o), Some(t)) => (b.clone(), o.clone(), t.clone()),
+        _ => return Err(Error::Protocol("pointer CAS conflict with no mergeable roots".into())),
+    };
+    // 3-way merge the writer's champ tree and re-point at the merge. By now the
+    // buffered blocks (including `ours`) have been flushed to the target.
+    let merged_wd = champ_merge::merge_writer_data(owner, &w.signer, &base, &ours, &theirs, target.clone(), tid).await?;
+    let merged_root = crate::storage::put_block_signed(target.as_ref(), owner, &w.signer, merged_wd, tid).await?;
+    let seq = remote.sequence.map(|s| s + 1);
+    let resolved = PointerUpdate::new(remote.updated.clone(), Some(merged_root), seq);
+    if !pointers.set_pointer_update(owner, &w.signer, &resolved).await? {
+        return Err(Error::Protocol("pointer commit rejected after merge".into()));
+    }
     Ok(())
 }
 
@@ -703,80 +865,75 @@ impl Signers<'_> {
     }
 }
 
-/// Send `owner`'s buffered writes as one `bulk/commit` (`ServerBulkCommitter`):
-/// blocks too large to travel inline are written first under a transaction, and a
-/// commit too big for one call is split.
-async fn bulk_commit_owner(blocks: &BufferedStorage, pointers: &BufferedPointers, owner: &PublicKeyHash) -> Result<()> {
-    let writes = pointers.writes_for(owner);
-    if writes.is_empty() {
-        return Ok(());
+/// Send `owner`'s buffered writes as one `bulk/commit` (`ServerBulkCommitter`). Blocks too
+/// large to travel inline are written already, and a commit too big for one call is split.
+async fn bulk_commit_owner(
+    target: &Arc<dyn ContentAddressedStorage>,
+    owner: &PublicKeyHash,
+    signers: &Signers<'_>,
+    parts: &[Vec<(Cid, &BufferedBlock)>],
+    pre_written: &[Vec<Cid>],
+    tid: Option<TransactionId>,
+    roots: &[Option<Cid>],
+) -> Result<()> {
+    let mut writers = Vec::with_capacity(parts.len());
+    for ((w, part), pre_written) in signers.writes.iter().zip(parts).zip(pre_written) {
+        let inline = |raw: bool| -> Vec<Vec<u8>> {
+            part.iter().filter(|(_, b)| b.is_raw == raw && !b.is_large()).map(|(_, b)| b.data.to_vec()).collect()
+        };
+        let signed = w.signer.secret.sign_message(&w.update.serialize(), crate::keys::SigningDomain::Pointer)?;
+        writers.push(bulk::WriterCommit {
+            writer: w.writer.clone(),
+            cbor_blocks: inline(false),
+            raw_blocks: inline(true),
+            pre_written: pre_written.clone(),
+            pointer: Some(SignedPointerUpdate::new(w.writer.clone(), signed)),
+            block_list_signature: None,
+        });
     }
-    let roots: Vec<Option<Cid>> = writes.iter().map(|w| w.update.updated.clone()).collect();
-    let parts = blocks.partition_by_root(owner, &roots);
-    let target = blocks.target();
-    let needs_tid = parts.iter().flatten().any(|(_, b)| b.is_raw && b.data.len() >= MAX_SMALL_BLOCK_SIZE);
-    let tid = if needs_tid { Some(target.start_transaction(owner).await?) } else { None };
-
-    let result = async {
-        let mut writers = Vec::with_capacity(writes.len());
-        for (w, part) in writes.iter().zip(parts) {
-            let (mut cbor, mut raw, mut large) = (Vec::new(), Vec::new(), Vec::new());
-            for (_, b) in part {
-                if !b.is_raw {
-                    cbor.push(b.data);
-                } else if b.data.len() < MAX_SMALL_BLOCK_SIZE {
-                    raw.push(b.data);
-                } else {
-                    large.push(b.data);
-                }
-            }
-            let pre_written = match &tid {
-                Some(t) => pre_write(&target, owner, &w.signer, large, t).await?,
-                None => Vec::new(),
-            };
-            let signed = w.signer.secret.sign_message(&w.update.serialize(), crate::keys::SigningDomain::Pointer)?;
-            writers.push(bulk::WriterCommit {
-                writer: w.writer.clone(),
-                cbor_blocks: cbor,
-                raw_blocks: raw,
-                pre_written,
-                pointer: Some(SignedPointerUpdate::new(w.writer.clone(), signed)),
-                block_list_signature: None,
-            });
-        }
-        let commit = bulk::BulkCommit { tid: tid.clone(), writers };
-        send_bulk_commit(target.as_ref(), owner, commit, &Signers { writes: &writes }, &roots).await
-    }
-    .await;
-    if result.is_err() {
-        if let Some(t) = &tid {
-            let _ = target.close_transaction(owner, t).await;
-        }
-    }
-    result
+    send_bulk_commit(target.as_ref(), owner, bulk::BulkCommit { tid, writers }, signers, roots).await
 }
 
-/// Write blocks too large to travel inline, in batches with bounded concurrency.
+/// Make sure the blocks too large to travel inline are written under `tid`, writing those
+/// that weren't written ahead in batches with bounded concurrency.
 async fn pre_write(
     target: &Arc<dyn ContentAddressedStorage>,
     owner: &PublicKeyHash,
+    signers: &Signers<'_>,
     signer: &SigningPrivateKeyAndPublicHash,
-    large: Vec<Vec<u8>>,
+    part: &[(Cid, &BufferedBlock)],
     tid: &TransactionId,
 ) -> Result<Vec<Cid>> {
+    let (mut cids, mut to_write) = (Vec::new(), Vec::new());
+    for (cid, b) in part.iter().filter(|(_, b)| b.is_large()) {
+        cids.push(cid.clone());
+        if let Some(ahead) = b.ahead.clone() {
+            let written = ahead.clone().result().await;
+            // anything written under another transaction could be gone by the time this lands
+            if matches!(ahead.tid.get(), Some(Ok(t)) if t == tid) {
+                match written {
+                    Ok(()) => continue,
+                    // refused if its writer didn't exist yet
+                    Err(_) if signers.is_new(&b.writer) => {}
+                    // writing it again would get past a quota: a refusal gives the next write some slack
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        to_write.push(b.data.clone());
+    }
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BATCH_UPLOADS));
     let mut handles = Vec::new();
-    for batch in large.chunks(MAX_BLOCK_AUTHS) {
+    for batch in to_write.chunks(MAX_BLOCK_AUTHS) {
         let (target, owner, signer, tid, sem, batch) =
-            (target.clone(), owner.clone(), signer.clone(), tid.clone(), sem.clone(), batch.to_vec());
+            (target.clone(), owner.clone(), signer.clone(), tid.clone(), sem.clone(), batch.iter().map(|b| b.to_vec()).collect());
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await.unwrap();
             target.put_raw_batch(&owner, &signer, batch, &tid).await
         }));
     }
-    let mut cids = Vec::new();
     for h in handles {
-        cids.extend(h.await.map_err(|e| Error::Protocol(format!("block write task panicked: {e}")))??);
+        h.await.map_err(|e| Error::Protocol(format!("block write task panicked: {e}")))??;
     }
     Ok(cids)
 }
@@ -954,6 +1111,7 @@ fn split(
 pub struct BufferedNetwork {
     blocks: Arc<BufferedStorage>,
     pointers: Arc<BufferedPointers>,
+    committer: Committer,
     buffer_size: usize,
     safe_to_commit: Arc<AtomicBool>,
 }
@@ -982,13 +1140,15 @@ impl BufferedNetwork {
     ) -> BufferedNetwork {
         let blocks = Arc::new(BufferedStorage::new(target_storage, read_cache_size));
         let safe_to_commit = Arc::new(AtomicBool::new(true));
-        let pointers = Arc::new(BufferedPointers::with_auto_commit(
-            target_pointers,
-            blocks.clone(),
-            buffer_size,
-            safe_to_commit.clone(),
-        ));
-        BufferedNetwork { blocks, pointers, buffer_size, safe_to_commit }
+        let committer = Committer {
+            blocks: blocks.clone(),
+            pointers: target_pointers,
+            updates: Default::default(),
+            turn: Default::default(),
+            background_failure: Default::default(),
+        };
+        let pointers = Arc::new(BufferedPointers::with_auto_commit(committer.clone(), buffer_size, safe_to_commit.clone()));
+        BufferedNetwork { blocks, pointers, committer, buffer_size, safe_to_commit }
     }
 
     /// The buffered block store to pass as `store` to filesystem operations.
@@ -1024,12 +1184,10 @@ impl BufferedNetwork {
 
     /// Flush all buffered blocks and pointer updates (`commit`): GC blocks to the
     /// committed roots, bulk-write them, then commit the pointers. Each owner's
-    /// writes go to that owner's server; `owner` is used if nothing records one.
-    pub async fn commit(&self, owner: &PublicKeyHash) -> Result<()> {
-        if self.blocks.is_empty() && self.pointers.is_empty() {
-            return Ok(());
-        }
-        flush(&self.blocks, &self.pointers, owner).await
+    /// writes go to that owner's server. Waits for a commit in the background, and fails
+    /// if that did. What a failed commit didn't apply stays buffered.
+    pub async fn commit(&self, _owner: &PublicKeyHash) -> Result<()> {
+        self.committer.commit().await
     }
 
     pub fn force_clear(&self) {
@@ -1044,8 +1202,12 @@ impl BufferedNetwork {
 
     /// Discard the pointer updates buffered since `cp`, e.g. after the update that
     /// made them failed part way, so a later commit doesn't send half of it. Blocks
-    /// they alone reference are dropped when the buffer is next committed.
-    pub fn rollback(&self, cp: &Checkpoint) {
+    /// they alone reference are dropped when the buffer is next committed. Waits for a
+    /// commit in the background, so what is read next includes what it wrote.
+    pub async fn rollback(&self, cp: &Checkpoint) {
+        let _turn = self.committer.turn().await;
+        // whatever that commit failed to write is buffered again, so is in the next one
+        self.committer.background_failure.lock().unwrap().take();
         self.pointers.rollback(cp);
     }
 }
@@ -1062,6 +1224,20 @@ mod tests {
         ram: RamStorage,
         puts: Mutex<Vec<PublicKeyHash>>,
         pointers: Mutex<Vec<(PublicKeyHash, PublicKeyHash)>>,
+        targets: Mutex<HashMap<PublicKeyHash, Vec<u8>>>,
+        /// The raw blocks written, and the transaction each was written under.
+        raw: Mutex<Vec<(Vec<u8>, String)>>,
+        transactions: std::sync::atomic::AtomicUsize,
+        closed: Mutex<Vec<String>>,
+        /// Cbor writes wait here while it is held.
+        gate: tokio::sync::Mutex<()>,
+        failing_cbor_puts: std::sync::atomic::AtomicUsize,
+        failing_raw_puts: std::sync::atomic::AtomicUsize,
+        failing_transactions: std::sync::atomic::AtomicUsize,
+    }
+
+    fn take_one(n: &std::sync::atomic::AtomicUsize) -> bool {
+        n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
     }
 
     #[async_trait]
@@ -1073,10 +1249,16 @@ mod tests {
             self.ram.ids().await
         }
         async fn start_transaction(&self, owner: &PublicKeyHash) -> Result<TransactionId> {
-            self.ram.start_transaction(owner).await
+            let _ = owner;
+            if take_one(&self.failing_transactions) {
+                return Err(Error::Http("no transaction".into()));
+            }
+            Ok(TransactionId(self.transactions.fetch_add(1, Ordering::SeqCst).to_string()))
         }
         async fn close_transaction(&self, owner: &PublicKeyHash, tid: &TransactionId) -> Result<bool> {
-            self.ram.close_transaction(owner, tid).await
+            let _ = owner;
+            self.closed.lock().unwrap().push(tid.0.clone());
+            Ok(true)
         }
         async fn get(&self, owner: &PublicKeyHash, hash: &Cid, bat: Option<&BatWithId>) -> Result<Option<CborObject>> {
             self.ram.get(owner, hash, bat).await
@@ -1086,10 +1268,18 @@ mod tests {
         }
         async fn put(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, s: Vec<Vec<u8>>, b: Vec<Vec<u8>>, tid: &TransactionId) -> Result<Vec<Cid>> {
             self.puts.lock().unwrap().push(owner.clone());
+            let _open = self.gate.lock().await;
+            if take_one(&self.failing_cbor_puts) {
+                return Err(Error::Http("status 500: cbor refused".into()));
+            }
             self.ram.put(owner, writer, s, b, tid).await
         }
         async fn put_raw(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, s: Vec<Vec<u8>>, b: Vec<Vec<u8>>, tid: &TransactionId) -> Result<Vec<Cid>> {
             self.puts.lock().unwrap().push(owner.clone());
+            if take_one(&self.failing_raw_puts) {
+                return Err(Error::QuotaExceeded("full".into()));
+            }
+            self.raw.lock().unwrap().extend(b.iter().map(|b| (b.clone(), tid.0.clone())));
             self.ram.put_raw(owner, writer, s, b, tid).await
         }
         async fn get_size(&self, owner: &PublicKeyHash, block: &Multihash) -> Result<Option<u64>> {
@@ -1102,15 +1292,22 @@ mod tests {
 
     #[async_trait]
     impl MutablePointers for Recording {
-        async fn set_pointer(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, _p: Vec<u8>) -> Result<bool> {
+        async fn set_pointer(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, p: Vec<u8>) -> Result<bool> {
+            let parse = |p: &[u8]| PointerUpdate::from_cbor(&CborObject::from_bytes(&p[64..]).unwrap()).unwrap();
+            let mut targets = self.targets.lock().unwrap();
+            let current = targets.get(writer).and_then(|p| parse(p).updated);
+            if parse(&p).original != current {
+                return Ok(false);
+            }
+            targets.insert(writer.clone(), p);
             self.pointers.lock().unwrap().push((owner.clone(), writer.clone()));
             Ok(true)
         }
         async fn set_pointers(&self, _o: &PublicKeyHash, _u: Vec<SignedPointerUpdate>) -> Result<bool> {
             Ok(true)
         }
-        async fn get_pointer(&self, _o: &PublicKeyHash, _w: &PublicKeyHash) -> Result<Option<Vec<u8>>> {
-            Ok(None)
+        async fn get_pointer(&self, _o: &PublicKeyHash, w: &PublicKeyHash) -> Result<Option<Vec<u8>>> {
+            Ok(self.targets.lock().unwrap().get(w).cloned())
         }
     }
 
@@ -1143,5 +1340,184 @@ mod tests {
             ]
         );
         assert!(net.storage().is_empty() && net.pointers().is_empty());
+    }
+
+    const BUFFER: usize = 1000;
+    const LARGE: usize = MAX_SMALL_BLOCK_SIZE;
+
+    /// Point `s` at a new root of `size` bytes linking to `links`, through the buffer.
+    async fn write(net: &BufferedNetwork, s: &SigningPrivateKeyAndPublicHash, fill: u8, size: usize, links: &[Cid]) -> Result<Cid> {
+        let owner = &s.public_key_hash;
+        let block = CborObject::List(
+            std::iter::once(CborObject::ByteString(vec![fill; size]))
+                .chain(links.iter().map(|l| CborObject::MerkleLink(l.to_bytes())))
+                .collect(),
+        );
+        let cid = net.storage().put(owner, owner, vec![vec![0]], vec![block.to_bytes()], &TransactionId("t".into())).await?.remove(0);
+        let current = net.pointers().get_pointer_target(owner, owner, net.storage().as_ref()).await?;
+        let update = PointerUpdate::new(current.updated, Some(cid.clone()), PointerUpdate::increment(current.sequence));
+        net.pointers().set_pointer_update(owner, s, &update).await?;
+        Ok(cid)
+    }
+
+    async fn put_large(net: &BufferedNetwork, s: &SigningPrivateKeyAndPublicHash, fill: u8) -> Cid {
+        let owner = &s.public_key_hash;
+        net.storage().put_raw_batch(owner, s, vec![vec![fill; LARGE]], &TransactionId("t".into())).await.unwrap().remove(0)
+    }
+
+    async fn settle() {
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn target_of(target: &Arc<Recording>, s: &SigningPrivateKeyAndPublicHash) -> PointerUpdate {
+        target.get_pointer_target(&s.public_key_hash, &s.public_key_hash, target.as_ref()).await.unwrap()
+    }
+
+    /// A full buffer commits while the next one fills, and neither loses anything.
+    #[tokio::test]
+    async fn a_full_buffer_commits_in_the_background() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), BUFFER, 0);
+        let s = signer(1);
+        let owner = &s.public_key_hash;
+        let gate = target.gate.lock().await;
+        let first = write(&net, &s, 1, BUFFER, &[]).await.unwrap();
+        settle().await;
+        assert!(net.storage().is_empty(), "the commit took the buffer");
+        assert_eq!(target_of(&target, &s).await.updated, None, "the commit hasn't landed");
+        assert!(net.storage().get_raw(owner, &first, None).await.unwrap().is_some(), "what it took can still be read");
+
+        let second = write(&net, &s, 2, 10, &[]).await.unwrap();
+        drop(gate);
+        settle().await;
+        assert_eq!(target_of(&target, &s).await.updated, Some(first.clone()));
+        assert!(net.storage().has_buffered_block(&second));
+        net.commit(owner).await.unwrap();
+        let landed = target_of(&target, &s).await;
+        assert_eq!((landed.original, landed.updated, landed.sequence), (Some(first), Some(second.clone()), Some(2)));
+        assert!(target.ram.get_raw(owner, &second, None).await.unwrap().is_some());
+        assert!(net.storage().is_empty() && net.pointers().is_empty());
+    }
+
+    /// The next commit fails with a background commit's error, and the one after it sends
+    /// everything.
+    #[tokio::test]
+    async fn a_background_failure_fails_the_next_commit() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), BUFFER, 0);
+        let s = signer(1);
+        let owner = &s.public_key_hash;
+        target.failing_cbor_puts.store(1, Ordering::SeqCst);
+        let first = write(&net, &s, 1, BUFFER, &[]).await.unwrap();
+        let second = write(&net, &s, 2, 10, &[first.clone()]).await.unwrap();
+        let e = net.commit(owner).await.unwrap_err();
+        assert!(e.to_string().contains("cbor refused"), "{e}");
+        assert_eq!(target_of(&target, &s).await.updated, None);
+
+        net.commit(owner).await.unwrap();
+        assert_eq!(target_of(&target, &s).await.updated, Some(second));
+        assert!(target.ram.get_raw(owner, &first, None).await.unwrap().is_some());
+    }
+
+    /// Rolling back an update keeps what earlier ones buffered, also when a commit landed
+    /// after the checkpoint was taken.
+    #[tokio::test]
+    async fn a_rollback_after_a_background_commit_keeps_earlier_updates() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), BUFFER, 0);
+        let s = signer(1);
+        let gate = target.gate.lock().await;
+        write(&net, &s, 1, BUFFER, &[]).await.unwrap();
+        let kept = write(&net, &s, 2, 10, &[]).await.unwrap();
+        let cp = net.checkpoint();
+        write(&net, &s, 3, 10, &[]).await.unwrap();
+        drop(gate);
+        settle().await;
+        net.rollback(&cp).await;
+        net.commit(&s.public_key_hash).await.unwrap();
+        assert_eq!(target_of(&target, &s).await.updated, Some(kept));
+    }
+
+    /// As above, where the commit failed, so what it took is buffered again.
+    #[tokio::test]
+    async fn a_rollback_after_a_failed_background_commit_keeps_earlier_updates() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), BUFFER, 0);
+        let s = signer(1);
+        target.failing_cbor_puts.store(1, Ordering::SeqCst);
+        let kept = write(&net, &s, 1, 10, &[]).await.unwrap();
+        let cp = net.checkpoint();
+        write(&net, &s, 2, BUFFER, &[]).await.unwrap();
+        net.rollback(&cp).await;
+        net.commit(&s.public_key_hash).await.unwrap();
+        assert_eq!(target_of(&target, &s).await.updated, Some(kept));
+    }
+
+    /// Large blocks are sent as they are buffered, under the transaction the commit closes.
+    #[tokio::test]
+    async fn large_blocks_are_written_ahead() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), usize::MAX, 0);
+        let s = signer(1);
+        for round in 0..2u8 {
+            let cid = put_large(&net, &s, round).await;
+            settle().await;
+            assert_eq!(target.raw.lock().unwrap().len(), round as usize + 1, "written before any commit");
+            assert_eq!(target.closed.lock().unwrap().len(), round as usize);
+            write(&net, &s, round, 10, &[cid]).await.unwrap();
+            net.commit(&s.public_key_hash).await.unwrap();
+            let raw = target.raw.lock().unwrap().clone();
+            assert_eq!(raw.len(), round as usize + 1, "not written again");
+            assert_eq!(target.closed.lock().unwrap().last(), Some(&raw[round as usize].1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_ahead_fails_the_commit() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), usize::MAX, 0);
+        let s = signer(1);
+        write(&net, &s, 1, 10, &[]).await.unwrap();
+        net.commit(&s.public_key_hash).await.unwrap();
+        target.failing_raw_puts.store(1, Ordering::SeqCst);
+        let cid = put_large(&net, &s, 2).await;
+        write(&net, &s, 2, 10, &[cid]).await.unwrap();
+        assert!(matches!(net.commit(&s.public_key_hash).await, Err(Error::QuotaExceeded(_))));
+        assert!(target.raw.lock().unwrap().is_empty());
+    }
+
+    /// The server refuses a writer's blocks until the commit creating it, so those are
+    /// written again.
+    #[tokio::test]
+    async fn a_new_writers_refused_write_ahead_is_written_again() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), usize::MAX, 0);
+        let s = signer(1);
+        target.failing_raw_puts.store(1, Ordering::SeqCst);
+        let cid = put_large(&net, &s, 1).await;
+        settle().await;
+        let root = write(&net, &s, 1, 10, &[cid]).await.unwrap();
+        net.commit(&s.public_key_hash).await.unwrap();
+        assert_eq!(target.raw.lock().unwrap().len(), 1);
+        assert_eq!(target_of(&target, &s).await.updated, Some(root));
+    }
+
+    #[tokio::test]
+    async fn a_write_ahead_without_a_transaction_is_written_again() {
+        let target = Arc::new(Recording::default());
+        let net = BufferedNetwork::new(target.clone(), target.clone(), usize::MAX, 0);
+        let s = signer(1);
+        write(&net, &s, 1, 10, &[]).await.unwrap();
+        net.commit(&s.public_key_hash).await.unwrap();
+        target.failing_transactions.store(1, Ordering::SeqCst);
+        let cid = put_large(&net, &s, 2).await;
+        settle().await;
+        assert!(target.raw.lock().unwrap().is_empty());
+        let root = write(&net, &s, 2, 10, &[cid]).await.unwrap();
+        net.commit(&s.public_key_hash).await.unwrap();
+        assert_eq!(target.raw.lock().unwrap().len(), 1);
+        assert_eq!(target_of(&target, &s).await.updated, Some(root));
     }
 }

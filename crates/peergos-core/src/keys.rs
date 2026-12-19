@@ -71,7 +71,7 @@ pub const SLHDSA_SHA2_128F: i64 = 0x3;
 pub const MAX_SIGNATURE_BYTES: usize = slhdsa::SIGNATURE_BYTES;
 
 /// Whether new identities get SLH-DSA-SHA2-128f keys, as `SigningKeyPair.SLHDSA_IDENTITIES`.
-static SLHDSA_IDENTITIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SLHDSA_IDENTITIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn slhdsa_identities() -> bool {
     SLHDSA_IDENTITIES.load(std::sync::atomic::Ordering::Relaxed)
@@ -83,7 +83,7 @@ pub fn set_slhdsa_identities(enabled: bool) {
 
 /// Whether new non-identity writers get composite Ed25519 + ML-DSA-44 keys, as
 /// `SigningKeyPair.HYBRID_WRITERS`.
-static HYBRID_WRITERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HYBRID_WRITERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn hybrid_writers() -> bool {
     HYBRID_WRITERS.load(std::sync::atomic::Ordering::Relaxed)

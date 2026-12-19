@@ -1,7 +1,8 @@
 //! An account made with Ed25519 writers moves to hybrid writers on login. A test
 //! binary of its own, as it turns the process wide switch on part way.
 
-use peergos_core::keys::set_hybrid_writers;
+use peergos_core::keys::{set_hybrid_writers, set_slhdsa_identities, OwnerProof, SigningKeyPair};
+use peergos_cbor::{CborObject, CborString, Cborable};
 use peergos_core::mutable::MutablePointers;
 use peergos_core::{ContentAddressedStorage, HttpPoster};
 use peergos_fs::UserContext;
@@ -29,9 +30,28 @@ async fn befriend(a: (&str, &str), b: (&str, &str), poster: &Poster, store: &Sto
     }
 }
 
+async fn set_named_key(user: &peergos_fs::LoggedInUser, present: bool, store: &Store, mutable: &Mut) {
+    let id = &user.identity;
+    let current = mutable.get_pointer_target(id, id, store.as_ref()).await.unwrap();
+    let wd = store.get(id, current.updated.as_ref().unwrap(), None).await.unwrap().unwrap();
+    let CborObject::Map(mut wd) = wd else { panic!("writer data is a map") };
+    if present {
+        let key = SigningKeyPair::random().unwrap().to_private_and_hash().unwrap();
+        let proof = OwnerProof::build(&key, id).unwrap().to_cbor();
+        wd.insert(CborString::new("named"), CborObject::map().put("pki", proof).build());
+    } else {
+        wd.remove(&CborString::new("named"));
+    }
+    let tid = store.start_transaction(id).await.unwrap();
+    let cid = peergos_core::put_block_signed(store.as_ref(), id, &user.signer, CborObject::Map(wd).to_bytes(), &tid).await.unwrap();
+    let update = peergos_core::PointerUpdate::new(current.updated, Some(cid), peergos_core::PointerUpdate::increment(current.sequence));
+    assert!(mutable.set_pointer_update(id, &user.signer, &update).await.unwrap());
+}
+
 #[tokio::test]
 async fn ed25519_account_moves_to_hybrid_writers_on_login() {
     set_hybrid_writers(false);
+    set_slhdsa_identities(false);
     let server = MockServer::new();
     let (poster, store, mutable) = server.connect();
     for (u, p) in [("alice", "apw"), ("bob", "bpw")] {
@@ -57,6 +77,15 @@ async fn ed25519_account_moves_to_hybrid_writers_on_login() {
     assert!(old_home.writer.is_identity());
 
     set_hybrid_writers(true);
+    set_slhdsa_identities(true);
+    // as the peergos user's identity owns the pki key
+    set_named_key(&alice, true, &store, &mutable).await;
+    UserContext::sign_in("alice", "apw", None, poster.clone(), store.clone(), mutable.clone()).await.unwrap();
+    assert_eq!(server.identities("alice").len(), 1, "an identity with a named key is left alone");
+    let named = peergos_fs::login("alice", "apw", poster.as_ref(), store.clone(), mutable.as_ref(), None).await.unwrap();
+    assert_eq!(named.home(), Some(&old_home), "and so is its home");
+    set_named_key(&alice, false, &store, &mutable).await;
+
     server.set_auth_keys(false);
     UserContext::sign_in("alice", "apw", None, poster.clone(), store.clone(), mutable.clone()).await.unwrap();
     let alice = peergos_fs::login("alice", "apw", poster.as_ref(), store.clone(), mutable.as_ref(), None).await.unwrap();
@@ -67,6 +96,9 @@ async fn ed25519_account_moves_to_hybrid_writers_on_login() {
     let home = alice.home().unwrap().clone();
     assert!(!home.writer.is_identity(), "the home moved to a hybrid writer");
     assert!(alice.stored_home.is_none(), "the entry point names the new home");
+    assert!(!alice.identity.is_ed25519(), "the identity was replaced first");
+    assert_eq!(home.owner, alice.identity);
+    assert_eq!(server.identities("alice").len(), 2);
     assert_eq!(home.map_key, old_home.map_key, "the home kept its keys");
 
     let read = |path: &'static str| {

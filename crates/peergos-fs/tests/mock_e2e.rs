@@ -3402,6 +3402,45 @@ async fn remove_follower() {
 }
 
 /// Java `MultiUserTests.acceptAndReciprocateFollowRequestThenRemoveFollowRequest`
+/// Revoking a follower's read access sends caps again to everyone else with access, which
+/// mustn't include them through their write access.
+#[tokio::test]
+async fn remove_follower_with_write_access() {
+    let server = MockServer::new();
+    let (poster, store, mutable) = server.connect();
+    for (u, p) in [("alice", "apw"), ("bob", "bpw"), ("carol", "cpw")] {
+        UserContext::sign_up(u, p, None, poster.clone(), store.clone(), mutable.clone()).await.unwrap();
+    }
+    befriend(("alice", "apw"), ("bob", "bpw"), &poster, &store, &mutable).await;
+    befriend(("alice", "apw"), ("carol", "cpw"), &poster, &store, &mutable).await;
+    let alice = login("alice", "apw", &poster, &store, &mutable).await;
+    let dir = alice.get_home().await.unwrap().mkdir("folder").await.unwrap();
+    dir.upload("a.txt", b"shared").await.unwrap();
+    let user = alice.user().unwrap();
+    for friend in ["bob", "carol"] {
+        let cap = alice.get_by_path("folder").await.unwrap().unwrap().capability().clone();
+        peergos_fs::share_read_access(user, "folder", &cap, friend, store.clone(), mutable.as_ref()).await.unwrap();
+    }
+    for friend in ["bob", "carol"] {
+        let cap = alice.get_by_path("folder").await.unwrap().unwrap().capability().clone();
+        peergos_fs::share_write_access(user, "folder", &cap, "a.txt", friend, store.clone(), mutable.as_ref()).await.unwrap();
+    }
+
+    alice.remove_follower("bob").await.unwrap();
+
+    let alice = login("alice", "apw", &poster, &store, &mutable).await;
+    assert!(!alice.social_state().await.unwrap().followers.contains(&"bob".to_string()));
+    let shared = alice.get_by_path("shared").await.unwrap().unwrap().capability().clone();
+    let dirs = peergos_fs::list_directory(&shared, store.clone(), mutable.as_ref()).await.unwrap();
+    assert!(!dirs.iter().any(|d| d.name.contains("bob")), "{:?}", dirs.iter().map(|d| &d.name).collect::<Vec<_>>());
+    let bob = login("bob", "bpw", &poster, &store, &mutable).await;
+    assert!(!matches!(bob.get_by_path("/alice/folder/a.txt").await, Ok(Some(_))));
+    let carol = login("carol", "cpw", &poster, &store, &mutable).await;
+    let file = carol.get_by_path("/alice/folder/a.txt").await.unwrap().expect("carol still has it");
+    assert_eq!(file.read().await.unwrap(), b"shared");
+    assert!(file.capability().is_writable());
+}
+
 #[tokio::test]
 async fn accept_and_reciprocate_then_remove_follower() {
     let server = MockServer::new();

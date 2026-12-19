@@ -116,7 +116,7 @@ impl SyncFilesystem for PeergosSyncFS {
         }
         .await;
         if res.is_err() {
-            self.net.rollback(&cp);
+            self.net.rollback(&cp).await;
         }
         res
     }
@@ -139,7 +139,7 @@ impl SyncFilesystem for PeergosSyncFS {
         }
         .await;
         if res.is_err() {
-            self.net.rollback(&cp);
+            self.net.rollback(&cp).await;
         }
         res
     }
@@ -196,7 +196,7 @@ impl SyncFilesystem for PeergosSyncFS {
         }
         .await;
         if res.is_err() {
-            self.net.rollback(&cp);
+            self.net.rollback(&cp).await;
         }
         res
     }
@@ -223,7 +223,7 @@ impl SyncFilesystem for PeergosSyncFS {
         }
         .await;
         if res.is_err() {
-            self.net.rollback(&cp);
+            self.net.rollback(&cp).await;
         }
         res
     }
@@ -252,7 +252,7 @@ impl SyncFilesystem for PeergosSyncFS {
         }
         .await;
         if res.is_err() {
-            self.net.rollback(&cp);
+            self.net.rollback(&cp).await;
         }
         res
     }
@@ -281,7 +281,7 @@ impl SyncFilesystem for PeergosSyncFS {
         }
         .await;
         if res.is_err() {
-            self.net.rollback(&cp);
+            self.net.rollback(&cp).await;
         }
         res
     }
@@ -335,7 +335,7 @@ impl SyncFilesystem for PeergosSyncFS {
         }
         .await;
         if res.is_err() {
-            self.net.rollback(&cp);
+            self.net.rollback(&cp).await;
         }
         res
     }

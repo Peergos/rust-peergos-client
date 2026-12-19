@@ -593,7 +593,7 @@ impl SocialFeed {
         let user = self.ctx.user().ok_or_else(|| Error::Protocol("not signed in".into()))?.clone();
         let store = self.ctx.store();
         let mutable = self.ctx.mutable();
-        let friends = crate::get_friends(&user, store.clone(), mutable.as_ref()).await?;
+        let friends = crate::social::get_current_friends(&user, self.ctx.poster().as_ref(), store.clone(), mutable.as_ref()).await?;
 
         for friend in friends {
             let name = friend.owner_name.clone();

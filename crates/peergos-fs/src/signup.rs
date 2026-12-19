@@ -327,7 +327,7 @@ async fn create_empty_champ(
 
 /// The civil date `days` after the unix epoch, formatted `YYYY-MM-DD`
 /// (Howard Hinnant's days→civil algorithm).
-fn epoch_days_to_date(days: i64) -> String {
+pub(crate) fn epoch_days_to_date(days: i64) -> String {
     let z = days + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
     let doe = z - era * 146097;
@@ -341,6 +341,42 @@ fn epoch_days_to_date(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// The expiry of a username claim made now: two months on.
+pub(crate) fn claim_expiry() -> String {
+    epoch_days_to_date(now_epoch() / 86400 + 60)
+}
+
+/// `UserPublicKeyLink.Claim.build`.
+pub(crate) fn build_claim(
+    signer: &peergos_core::SecretSigningKey,
+    username: &str,
+    expiry: &str,
+    storage_providers: &[Vec<u8>],
+) -> Result<CborObject> {
+    let mut payload = Vec::new();
+    serialize_string(&mut payload, username);
+    serialize_string(&mut payload, expiry);
+    payload.extend_from_slice(&(storage_providers.len() as u32).to_be_bytes());
+    for p in storage_providers {
+        serialize_bytes(&mut payload, p);
+    }
+    let signed = signer.sign_message(&payload, peergos_core::SigningDomain::UsernameClaim)?;
+    Ok(CborObject::List(vec![
+        CborObject::Str(username.to_string()),
+        CborObject::Str(expiry.to_string()),
+        CborObject::List(storage_providers.iter().cloned().map(CborObject::ByteString).collect()),
+        CborObject::ByteString(signed),
+    ]))
+}
+
+/// A `ProofOfWork` over `data`.
+pub(crate) fn proof_of_work(difficulty: i32, data: &[u8]) -> CborObject {
+    CborObject::map()
+        .put("prefix", CborObject::ByteString(peergos_crypto::hash::generate_proof_of_work(difficulty, data)))
+        .put("type", CborObject::Long(0x12)) // sha2-256
+        .build()
+}
+
 /// Build the single-link username claim chain (`UserPublicKeyLink.createInitial`).
 fn build_claim_chain(
     identity: &SigningPrivateKeyAndPublicHash,
@@ -348,20 +384,7 @@ fn build_claim_chain(
     expiry: &str,
     storage_provider: &Cid,
 ) -> Result<CborObject> {
-    // Claim.build payload: serialize(username) + serialize(expiry) + writeInt(n) + serialize(provider)
-    let mut payload = Vec::new();
-    serialize_string(&mut payload, username);
-    serialize_string(&mut payload, expiry);
-    payload.extend_from_slice(&1u32.to_be_bytes());
-    serialize_bytes(&mut payload, &storage_provider.to_bytes());
-    let signed = identity.secret.sign_message(&payload, peergos_core::SigningDomain::UsernameClaim)?;
-
-    let claim = CborObject::List(vec![
-        CborObject::Str(username.to_string()),
-        CborObject::Str(expiry.to_string()),
-        CborObject::List(vec![CborObject::ByteString(storage_provider.to_bytes())]),
-        CborObject::ByteString(signed),
-    ]);
+    let claim = build_claim(&identity.secret, username, expiry, &[storage_provider.to_bytes()])?;
     Ok(CborObject::map()
         .put("owner", identity.public_key_hash.to_cbor())
         .put("claim", claim)
@@ -378,10 +401,31 @@ fn build_claim_chain(
 /// `token` is the optional signup token (invite/registration token) some servers
 /// require. `real_store` is the live server storage (used only for its node id).
 /// On success the account exists and can be logged in.
+///
+/// A server older than SLH-DSA identities refuses their signup as too big before storing
+/// anything. The account then starts with an Ed25519 identity, which a later login
+/// replaces once its server can take an SLH-DSA one's signatures.
 pub async fn signup(
     username: &str,
     password: &str,
     token: Option<&str>,
+    poster: &dyn HttpPoster,
+    real_store: &dyn ContentAddressedStorage,
+) -> Result<()> {
+    match signup_once(username, password, token, SigningKeyPair::random_identity()?, poster, real_store).await {
+        Err(e) if peergos_core::keys::slhdsa_identities() && e.to_string().contains("too big") => {
+            log::info!("Signing up with an Ed25519 identity, as our server refused an SLH-DSA one's signup");
+            signup_once(username, password, token, SigningKeyPair::random()?, poster, real_store).await
+        }
+        r => r,
+    }
+}
+
+async fn signup_once(
+    username: &str,
+    password: &str,
+    token: Option<&str>,
+    identity_pair: SigningKeyPair,
     poster: &dyn HttpPoster,
     real_store: &dyn ContentAddressedStorage,
 ) -> Result<()> {
@@ -404,7 +448,6 @@ pub async fn signup(
     let login_pub = PublicSigningKey::new(login_public.to_vec());
     let root_key = SymmetricKey::new(key_bytes[32..64].to_vec(), false)?;
 
-    let identity_pair = SigningKeyPair::random_identity()?;
     let identity = identity_pair.to_private_and_hash()?;
     let identity_hash = identity.public_key_hash.clone();
 
@@ -578,8 +621,7 @@ pub async fn signup(
 
     // --- 6. Username claim chain + proof of work, then POST signup -------------
     let server_id = real_store.id().await?;
-    let expiry = epoch_days_to_date(now_epoch() / 86400 + 60);
-    let chain_link = build_claim_chain(&identity, username, &expiry, &server_id)?;
+    let chain_link = build_claim_chain(&identity, username, &claim_expiry(), &server_id)?;
     let chain_bytes = chain_link.to_bytes();
 
     let pow_data = CborObject::List(vec![chain_link.clone()]).to_bytes();
@@ -590,11 +632,7 @@ pub async fn signup(
     // with the required difficulty (`signupWithRetry`); recompute and resend.
     let mut difficulty = 0i32;
     for _ in 0..3 {
-        let prefix = peergos_crypto::hash::generate_proof_of_work(difficulty, &pow_data);
-        let proof = CborObject::map()
-            .put("prefix", CborObject::ByteString(prefix))
-            .put("type", CborObject::Long(0x12)) // sha2-256
-            .build();
+        let proof = proof_of_work(difficulty, &pow_data);
         match post_signup(poster, username, &chain_bytes, &oplog_bytes, &proof.to_bytes(), token).await? {
             None => return Ok(()),
             Some(required) => difficulty = required,
@@ -641,12 +679,16 @@ async fn post_signup(
         }
         Err(e) => return Err(e),
     };
-    // Response: readBoolean success; if false, readInt = required difficulty.
+    parse_required_difficulty(&res)
+}
+
+/// readBoolean success; if false, readInt = the difficulty the server requires.
+pub(crate) fn parse_required_difficulty(res: &[u8]) -> Result<Option<i32>> {
     if res.first().is_some_and(|b| *b != 0) {
         Ok(None)
     } else if res.len() >= 5 {
         Ok(Some(i32::from_be_bytes([res[1], res[2], res[3], res[4]])))
     } else {
-        Err(Error::Protocol("signup rejected by server".into()))
+        Err(Error::Protocol("request rejected by server".into()))
     }
 }

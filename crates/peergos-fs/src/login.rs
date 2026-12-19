@@ -86,6 +86,10 @@ pub struct LoggedInUser {
     pub stored_home: Option<AbsoluteCapability>,
     /// Authorises our time-limited reads with a session auth key.
     pub authoriser: Arc<crate::auth_key::RequestAuthoriser>,
+    /// Whether the entry points are in our identity's data, as before login data.
+    pub(crate) legacy: bool,
+    /// Whether our entry points hold a previous identity, which is being replaced.
+    pub(crate) replacing_identity: bool,
 }
 
 impl LoggedInUser {
@@ -132,6 +136,8 @@ impl LoggedInUser {
                 .collect::<Result<Vec<_>>>()?,
             mirror_bat: cbor.get("m").map(peergos_core::auth::BatWithId::from_cbor).transpose()?,
             stored_home: cbor.get("h").map(AbsoluteCapability::from_cbor).transpose()?,
+            legacy: false,
+            replacing_identity: false,
         })
     }
 
@@ -145,7 +151,7 @@ impl LoggedInUser {
 }
 
 /// The scrypt parameters + extra salt for key derivation (`ScryptGenerator`).
-struct ScryptParams {
+pub(crate) struct ScryptParams {
     memory_cost: u8,
     cpu_cost: u32,
     parallelism: u32,
@@ -154,7 +160,7 @@ struct ScryptParams {
 }
 
 impl ScryptParams {
-    fn from_writer_data(wd: &CborObject) -> Result<ScryptParams> {
+    pub(crate) fn from_writer_data(wd: &CborObject) -> Result<ScryptParams> {
         let algo = wd
             .get("algorithm")
             .ok_or_else(|| Error::Protocol("No login algorithm specified in user data!".into()))?;
@@ -185,15 +191,15 @@ const LOGIN_MEMORY_COST: u8 = 17;
 const LOGIN_CPU_COST: u32 = 8;
 
 /// The derived login credentials (`UserWithRoot`).
-struct GeneratedUser {
-    login_pub: PublicSigningKey,
+pub(crate) struct GeneratedUser {
+    pub login_pub: PublicSigningKey,
     login_secret: SecretSigningKey,
-    root: SymmetricKey,
+    pub root: SymmetricKey,
 }
 
 /// `UserUtil.generateUser`: scrypt(username+extraSalt, password) → login signing
 /// keypair + root key. The boxing key derivation is skipped (unused for login).
-fn generate_user(username: &str, password: &str, algo: &ScryptParams) -> Result<GeneratedUser> {
+pub(crate) fn generate_user(username: &str, password: &str, algo: &ScryptParams) -> Result<GeneratedUser> {
     if password == username {
         return Err(Error::Protocol(
             "Your password cannot be the same as your username!".into(),
@@ -352,14 +358,13 @@ async fn fetch_login(
 
 /// `Account.getLoginData` — fetch and decrypt the encrypted entry points. If the
 /// server requires a second factor, `mfa` is invoked with the challenge and the
-/// login is retried with the response (`getLogin` again). Returns the raw
-/// `EntryPoints` cbor.
-async fn get_login_data(
+/// login is retried with the response (`getLogin` again).
+pub(crate) async fn get_login_data(
     poster: &dyn HttpPoster,
     username: &str,
     creds: &GeneratedUser,
     mfa: Option<&MfaResponder<'_>>,
-) -> Result<CborObject> {
+) -> Result<StoredLogin> {
     // The signed timestamp authorises both the initial request and the MFA retry.
     let auth = to_hex(&sign_now(&creds.login_secret)?);
     let author = to_hex(&creds.login_pub.serialize());
@@ -369,7 +374,7 @@ async fn get_login_data(
     if resp.get("a").and_then(|c| c.as_bool()).unwrap_or(false) {
         let static_data = resp.get("r").ok_or_else(|| Error::Cbor("LoginResponse missing 'r'".into()))?;
         // UserStaticData is a PaddedCipherText; decrypt with the root key → EntryPoints.
-        return decrypt_entry_points(static_data, &creds.root);
+        return StoredLogin::decrypt(static_data, &creds.root);
     }
 
     // Second factor required.
@@ -386,7 +391,51 @@ async fn get_login_data(
         return Err(Error::Protocol("Multi-factor authentication failed".into()));
     }
     let static_data = resp2.get("r").ok_or_else(|| Error::Cbor("LoginResponse missing 'r'".into()))?;
-    decrypt_entry_points(static_data, &creds.root)
+    StoredLogin::decrypt(static_data, &creds.root)
+}
+
+/// Entry points as the account server holds them, and decrypted.
+#[derive(Clone)]
+pub(crate) struct StoredLogin {
+    /// The `UserStaticData`, to make a later write conditional on.
+    pub stored: CborObject,
+    /// The `EntryPoints` cbor.
+    pub entries: CborObject,
+}
+
+impl StoredLogin {
+    fn decrypt(static_data: &CborObject, root: &SymmetricKey) -> Result<StoredLogin> {
+        Ok(StoredLogin { stored: static_data.clone(), entries: decrypt_entry_points(static_data, root)? })
+    }
+
+    pub(crate) fn encrypt(entries: CborObject, root: &SymmetricKey) -> Result<StoredLogin> {
+        let stored = crate::cryptree::PaddedCipherText::build(root, &entries, USER_STATIC_DATA_PADDING)?.to_cbor();
+        Ok(StoredLogin { stored, entries })
+    }
+}
+
+/// `Account.setLoginData`, signed by `signer`. With `expected`, it is only written if
+/// those are the entry points stored. Returns whether it was written.
+pub(crate) async fn set_login_data(
+    username: &str,
+    entry_points: &CborObject,
+    login_pub: &PublicSigningKey,
+    expected: Option<&CborObject>,
+    signer: &SecretSigningKey,
+    local: bool,
+    poster: &dyn HttpPoster,
+) -> Result<bool> {
+    let login_data = CborObject::map()
+        .put("u", CborObject::Str(username.to_string()))
+        .put("e", entry_points.clone())
+        .put("r", login_pub.to_cbor())
+        .put_opt("x", expected.cloned())
+        .build();
+    let auth = signer.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?;
+    let url = format!("{LOGIN_URL}setLogin?username={username}&local={local}");
+    // the identity's signature can be too big for the url
+    let res = crate::signed_request::send_with_body(poster, &url, "auth", &auth, login_data.to_bytes(), true).await?;
+    Ok(res.first().copied() == Some(1))
 }
 
 /// UserStaticData padding block size (`UserStaticData`), same as signup.
@@ -448,7 +497,7 @@ pub async fn change_password(
 
     // Verify the old password and fetch the current (decrypted) entry points.
     let old_creds = generate_user(username, old_password, &algo)?;
-    let entry_points_cbor = get_login_data(poster, username, &old_creds, mfa).await?;
+    let entry_points_cbor = get_login_data(poster, username, &old_creds, mfa).await?.entries;
     let (_, identity, _) = parse_entry_points(&entry_points_cbor, &controller)?;
     let identity = identity.ok_or_else(|| Error::Protocol("No identity key in login data".into()))?;
     let signer = SigningPrivateKeyAndPublicHash::new(controller, identity.secret);
@@ -456,16 +505,8 @@ pub async fn change_password(
     // Re-key: new login keypair + root from the new password (same salt), then
     // re-encrypt the same entry points under the new root and re-sign the login data.
     let new_creds = generate_user(username, new_password, &algo)?;
-    let new_static =
-        crate::cryptree::PaddedCipherText::build(&new_creds.root, &entry_points_cbor, USER_STATIC_DATA_PADDING)?.to_cbor();
-    let login_data = CborObject::map()
-        .put("u", CborObject::Str(username.to_string()))
-        .put("e", new_static)
-        .put("r", new_creds.login_pub.to_cbor())
-        .build();
-    let auth = signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?;
-    let res = set_login(poster, username, &login_data, &auth, false).await?;
-    if res.first().copied() != Some(1) {
+    let updated = StoredLogin::encrypt(entry_points_cbor, &new_creds.root)?;
+    if !set_login_data(username, &updated.stored, &new_creds.login_pub, None, &signer.secret, false, poster).await? {
         return Err(Error::Protocol("server rejected the password change".into()));
     }
     crate::auth_key::revoke_all(username, &signer.secret, poster).await;
@@ -499,23 +540,8 @@ pub async fn mirror_login_data(
     let algo = ScryptParams::from_writer_data(&wd)?;
 
     let creds = generate_user(username, password, &algo)?;
-    let entry_points_cbor = get_login_data(poster, username, &creds, mfa).await?;
-    let new_static =
-        crate::cryptree::PaddedCipherText::build(&creds.root, &entry_points_cbor, USER_STATIC_DATA_PADDING)?.to_cbor();
-    let login_data = CborObject::map()
-        .put("u", CborObject::Str(username.to_string()))
-        .put("e", new_static)
-        .put("r", creds.login_pub.to_cbor())
-        .build();
-    let auth = signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?;
-    let res = set_login(poster, username, &login_data, &auth, true).await?;
-    Ok(res.first().copied() == Some(1))
-}
-
-/// `Account.setLoginData`: the identity's signature can be too big for the url.
-async fn set_login(poster: &dyn HttpPoster, username: &str, login_data: &CborObject, auth: &[u8], local: bool) -> Result<Vec<u8>> {
-    let url = format!("{LOGIN_URL}setLogin?username={username}&local={local}");
-    crate::signed_request::send_with_body(poster, &url, "auth", auth, login_data.to_bytes(), true).await
+    let updated = StoredLogin::encrypt(get_login_data(poster, username, &creds, mfa).await?.entries, &creds.root)?;
+    set_login_data(username, &updated.stored, &creds.login_pub, None, &signer.secret, true, poster).await
 }
 
 /// Decrypt a `UserStaticData` (PaddedCipherText) to its `EntryPoints` cbor.
@@ -591,15 +617,33 @@ pub async fn login(
 
     // 3. Derive login credentials from the password.
     let algo = ScryptParams::from_writer_data(&wd)?;
-    let creds = generate_user(username, password, &algo)?;
+    let mut creds = generate_user(username, password, &algo)?;
 
     // 4./5. Get the entry points — either legacy (inside WriterData.static) or via
     // the login endpoint — and decrypt them with the root key.
     let (entry_points_cbor, legacy) = match wd.get("static") {
         Some(sd) => (decrypt_entry_points(sd, &creds.root)?, true),
-        None => (get_login_data(poster, username, &creds, mfa).await?, false),
+        None => match get_login_data(poster, username, &creds, mfa).await {
+            Ok(login) => (login.entries, false),
+            Err(e) => {
+                let Some((found, login, algorithm)) =
+                    login_with_previous_algorithm(username, password, &wd, &e, poster, &store, mutable, mfa).await
+                else {
+                    return Err(e);
+                };
+                let signer = identity_signer(&login.entries, &controller)?;
+                log::info!("Taking the login algorithm of the previous identity of {username}");
+                crate::identity::take_algorithm(&controller, &signer, &algorithm, &store, mutable).await?;
+                creds = found;
+                (login.entries, false)
+            }
+        },
     };
     let (mut entries, identity, boxer) = parse_entry_points(&entry_points_cbor, &controller)?;
+    // a replaced identity is still the owner in the caps it made
+    for e in entries.iter_mut().filter(|e| e.owner_name == username) {
+        e.pointer.owner = controller.clone();
+    }
     let stored_home = follow_moved_home(username, &mut entries, &store, mutable).await;
 
     // The identity signer: derived login key for legacy accounts, otherwise the
@@ -628,7 +672,45 @@ pub async fn login(
         mirror_bat,
         stored_home,
         authoriser,
+        legacy,
+        replacing_identity: entry_points_cbor.get("p").is_some(),
     })
+}
+
+fn identity_signer(entry_points: &CborObject, controller: &PublicKeyHash) -> Result<SigningPrivateKeyAndPublicHash> {
+    let (_, identity, _) = parse_entry_points(entry_points, controller)?;
+    let identity = identity.ok_or_else(|| Error::Protocol("No identity key in login data".into()))?;
+    Ok(SigningPrivateKeyAndPublicHash::new(controller.clone(), identity.secret))
+}
+
+/// A password changed from a session signing as our previous identity, while another
+/// device replaced it, put its new login algorithm in the previous identity's data, which
+/// the replacement had already copied (`loginWithPreviousAlgorithm`). Returns the
+/// credentials and login that algorithm gives, with the algorithm, for our identity to take.
+#[allow(clippy::too_many_arguments)]
+async fn login_with_previous_algorithm(
+    username: &str,
+    password: &str,
+    wd: &CborObject,
+    failure: &Error,
+    poster: &dyn HttpPoster,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+    mfa: Option<&MfaResponder<'_>>,
+) -> Option<(GeneratedUser, StoredLogin, CborObject)> {
+    if !failure.to_string().contains("Incorrect") {
+        return None;
+    }
+    let chain = crate::migrate::get_chain(poster, username).await.ok()?;
+    let previous = PublicKeyHash::from_cbor(chain.len().checked_sub(2).and_then(|i| chain[i].get("owner"))?).ok()?;
+    let (_, prev) = crate::identity::writer_data(&previous, &previous, store, mutable).await.ok()??;
+    let algorithm = prev.get("algorithm")?;
+    if wd.get("algorithm") == Some(algorithm) {
+        return None;
+    }
+    let creds = generate_user(username, password, &ScryptParams::from_writer_data(&prev).ok()?).ok()?;
+    let login = get_login_data(poster, username, &creds, mfa).await.ok()?;
+    Some((creds, login, algorithm.clone()))
 }
 
 /// Point our home entry at where our home is, if its root has been replaced by a
@@ -713,16 +795,9 @@ pub(crate) async fn replace_home_entry_point(
         store.close_transaction(owner, &tid).await?;
         return Ok(());
     }
-    let updated = replace_home_entry(&get_login_data(poster, username, &creds, mfa).await?, username, old, new)?;
-    let new_static = crate::cryptree::PaddedCipherText::build(&creds.root, &updated, USER_STATIC_DATA_PADDING)?.to_cbor();
-    let login_data = CborObject::map()
-        .put("u", CborObject::Str(username.to_string()))
-        .put("e", new_static)
-        .put("r", creds.login_pub.to_cbor())
-        .build();
-    let auth = signer.secret.signature_only(&login_data.to_bytes(), peergos_core::SigningDomain::Login)?;
-    let res = set_login(poster, username, &login_data, &auth, false).await?;
-    if res.first().copied() != Some(1) {
+    let updated = replace_home_entry(&get_login_data(poster, username, &creds, mfa).await?.entries, username, old, new)?;
+    let updated = StoredLogin::encrypt(updated, &creds.root)?;
+    if !set_login_data(username, &updated.stored, &creds.login_pub, None, &signer.secret, false, poster).await? {
         return Err(Error::Protocol(format!("Couldn't store the new home entry point for {username}")));
     }
     Ok(())

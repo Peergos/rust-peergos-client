@@ -80,7 +80,7 @@ fn collect_subtree<'a>(
     })
 }
 
-fn set_field(map: &CborObject, key: &str, value: CborObject) -> Result<CborObject> {
+pub(crate) fn set_field(map: &CborObject, key: &str, value: CborObject) -> Result<CborObject> {
     let mut m = match map {
         CborObject::Map(m) => m.clone(),
         _ => return Err(Error::Cbor("cryptree block is not a map".into())),
@@ -117,14 +117,14 @@ fn with_writer_link(
 }
 
 /// The owned-key champ key for a writer.
-fn owned_key(writer: &PublicKeyHash) -> Vec<u8> {
+pub(crate) fn owned_key(writer: &PublicKeyHash) -> Vec<u8> {
     let mut k = writer.to_cbor().to_bytes();
     k.reverse();
     k
 }
 
 /// Open `writer`'s WriterData and one of its champs (`field` is `tree` or `owned`).
-async fn open_champ(
+pub(crate) async fn open_champ(
     owner: &PublicKeyHash,
     writer: &PublicKeyHash,
     field: &str,
@@ -167,7 +167,7 @@ async fn commit_champ(
 
 /// Record that `parent` owns `child` (`addOwnedKeyAndCommit`): `child` signs its
 /// owner's key hash, and the proof goes in `parent`'s owned champ.
-async fn add_owned_writer(
+pub(crate) async fn add_owned_writer(
     owner: &PublicKeyHash,
     parent: &SigningPrivateKeyAndPublicHash,
     child: &SigningPrivateKeyAndPublicHash,
@@ -566,6 +566,67 @@ mod tests {
         assert_eq!(ctx.remove_orphaned_writers().await.unwrap(), 1);
         assert_eq!(ctx.remove_orphaned_writers().await.unwrap(), 0);
     }
+
+    async fn space_with_files(server: &MockServer, count: usize) -> (crate::UserContext, AbsoluteCapability) {
+        let (poster, store, mutable) = server.connect();
+        let ctx = crate::UserContext::sign_up("olga", "opw", None, poster, store.clone(), mutable.clone()).await.unwrap();
+        ctx.get_home().await.unwrap().mkdir("many").await.unwrap();
+        let many = ctx.get_by_path("many").await.unwrap().unwrap().capability().clone();
+        let user = ctx.user().unwrap();
+        let signer = recover_signer(user.home().unwrap(), store.clone(), mutable.as_ref()).await.unwrap();
+        let files = (0..count).map(|i| FileUpload::from_bytes(&format!("f{i:04}"), vec![i as u8; 10])).collect();
+        let folder = FolderUpload { rel_path: Vec::new(), files };
+        upload_subtree(user.home().unwrap(), &many, "many", signer, user.mirror_bat_id().as_ref(), vec![folder], store, mutable)
+            .await
+            .unwrap();
+        (ctx, many)
+    }
+
+    /// Nested spaces are looked for many nodes at a time, through every chunk of a directory.
+    #[tokio::test]
+    async fn the_search_for_nested_spaces_is_in_bulk() {
+        let server = MockServer::new();
+        let count = max_child_links_per_blob() + 10;
+        let (ctx, _) = space_with_files(&server, count).await;
+        let (_, store, mutable) = server.connect();
+        let user = ctx.user().unwrap();
+        let home = user.home().unwrap().clone();
+        let entries = list_directory(&ctx.get_by_path("many").await.unwrap().unwrap().capability().clone(), store.clone(), mutable.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), count);
+        let last = &entries[count - 1];
+        let many = ctx.get_by_path("many").await.unwrap().unwrap().capability().clone();
+        crate::share_write_access(user, "many", &many, &last.name, "bob", store.clone(), mutable.as_ref()).await.unwrap();
+
+        let before = server.request_count("api/v0/champ/get/bulk");
+        let mut found = Vec::new();
+        find_nested_writing_spaces(&home, &mut found, &store, mutable.as_ref()).await.unwrap();
+        let requests = server.request_count("api/v0/champ/get/bulk") - before;
+        assert_eq!(found.len(), 1);
+        assert_ne!(found[0].0.writer, home.writer);
+        assert_eq!(found[0].1.writer, home.writer);
+        assert!(requests < count / 5, "{requests} requests for {count} files");
+    }
+
+    /// A cap from before BATs has none to read the link left in its node's place with.
+    #[tokio::test]
+    async fn a_link_in_place_of_a_node_without_bats_has_none() {
+        let server = MockServer::new();
+        let (ctx, _) = space_with_files(&server, 1).await;
+        let (_, store, mutable) = server.connect();
+        let home = ctx.user().unwrap().home().unwrap().clone();
+        let (_, _, tree) = open_tree(&home.owner, &home.writer, &store, mutable.as_ref()).await.unwrap();
+        let mut node = fetch_chunk_node(&tree, &home, &home.map_key, &home.bat, store.as_ref()).await.unwrap().unwrap();
+        let mirror = ctx.user().unwrap().mirror_bat_id();
+        assert!(home.bat.is_some() && mirror.is_some());
+        let link = |node: &CryptreeNode, cap: &AbsoluteCapability| link_in_place_of(node, cap, &home, None, mirror.as_ref()).unwrap().0;
+        assert_eq!(link(&node, &home).bats.len(), 2);
+        let no_bat = AbsoluteCapability { bat: None, ..home.clone() };
+        assert!(link(&node, &no_bat).bats.is_empty(), "the mirror's alone would lock out the cap");
+        node.bats.clear();
+        assert!(link(&node, &home).bats.is_empty());
+    }
 }
 
 /// A writing space nested in another, the directory or link node in the other
@@ -577,41 +638,71 @@ pub(crate) struct NestedSpace {
 }
 
 /// The writing spaces nested in `dir`'s subtree, each with the directory or link
-/// node holding its cap (`FileWrapper.findNestedWritingSpaces`). Files' chunks are
-/// not read.
-pub(crate) fn find_nested_writing_spaces<'a>(
-    dir: &'a AbsoluteCapability,
-    out: &'a mut Vec<(AbsoluteCapability, AbsoluteCapability)>,
-    store: &'a Arc<dyn ContentAddressedStorage>,
-    mutable: &'a dyn MutablePointers,
-) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-    find_nested_writing_spaces_until(dir, out, &|_| false, store, mutable)
+/// node holding its cap (`FileWrapper.findNestedWritingSpaces`).
+pub(crate) async fn find_nested_writing_spaces(
+    dir: &AbsoluteCapability,
+    out: &mut Vec<(AbsoluteCapability, AbsoluteCapability)>,
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<()> {
+    find_nested_writing_spaces_until(dir, out, &|_| false, store, mutable).await
 }
 
-/// The same, stopping once those found are `enough`.
-pub(crate) fn find_nested_writing_spaces_until<'a>(
-    dir: &'a AbsoluteCapability,
-    out: &'a mut Vec<(AbsoluteCapability, AbsoluteCapability)>,
-    enough: &'a (dyn Fn(&[(AbsoluteCapability, AbsoluteCapability)]) -> bool + Sync),
-    store: &'a Arc<dyn ContentAddressedStorage>,
-    mutable: &'a dyn MutablePointers,
-) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>> {
-    Box::pin(async move {
-        for child in list_directory(dir, store.clone(), mutable).await? {
-            if enough(out) {
-                return Ok(());
-            }
-            if child.cap.writer != dir.writer {
-                out.push((child.cap, dir.clone()));
-            } else if child.is_dir != Some(false) {
-                match find_nested_writing_spaces_until(&child.cap, out, enough, store, mutable).await {
-                    Err(Error::Protocol(m)) if m.contains("points to a file") => {}
-                    r => r?,
+/// How many nodes a search looks up at once: a few full bulk requests.
+const SEARCH_BATCH_SIZE: usize = 4 * MAX_CHAMP_GETS;
+
+/// The same, stopping once those found are `enough`. Files are looked up too, as a link
+/// to one that is a writing space of its own is listed in its directory just as a file is.
+pub(crate) async fn find_nested_writing_spaces_until(
+    dir: &AbsoluteCapability,
+    out: &mut Vec<(AbsoluteCapability, AbsoluteCapability)>,
+    enough: &(dyn Fn(&[(AbsoluteCapability, AbsoluteCapability)]) -> bool + Sync),
+    store: &Arc<dyn ContentAddressedStorage>,
+    mutable: &dyn MutablePointers,
+) -> Result<()> {
+    let cache = CryptreeCache::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::from([dir.map_key.clone()]);
+    let mut to_search = vec![dir.clone()];
+    while !to_search.is_empty() && !enough(out) {
+        let rest = to_search.split_off(to_search.len().min(SEARCH_BATCH_SIZE));
+        let batch = std::mem::replace(&mut to_search, rest);
+        let (found, _) = retrieve_all_metadata_single_writer(&batch, store, mutable, &cache).await?;
+        let dirs: Vec<_> = found.into_iter().filter(|r| r.node.is_directory()).collect();
+        let listings = futures::future::try_join_all(dirs.iter().map(|d| async move {
+            let children = chunk_children(&d.cap, &d.node, store.as_ref()).await?;
+            Ok::<_, Error>((&d.cap, children, d.node.next_chunk_from_base(&d.cap.r_base_key)?))
+        }))
+        .await?;
+        for (holder, children, (map_key, bat)) in listings {
+            for child in children {
+                if child.writer != dir.writer {
+                    out.push((child, holder.clone()));
+                } else if seen.insert(child.map_key.clone()) {
+                    to_search.push(child);
                 }
             }
+            // a directory's later chunks hold more of its children
+            if seen.insert(map_key.clone()) {
+                to_search.push(AbsoluteCapability { map_key, bat, ..holder.clone() });
+            }
         }
-        Ok(())
-    })
+    }
+    Ok(())
+}
+
+/// The children named in one chunk of a directory (`getDirectChildrenCapabilities`).
+async fn chunk_children(
+    cap: &AbsoluteCapability,
+    node: &CryptreeNode,
+    store: &dyn ContentAddressedStorage,
+) -> Result<Vec<AbsoluteCapability>> {
+    let links = retrieve::FragmentedPaddedCipherText::from_cbor(&node.children_or_data)?
+        .get_and_decrypt(&cap.owner, &cap.r_base_key, store, |c| Ok(c.clone()))
+        .await?;
+    match ChildrenLinks::from_cbor(&links)? {
+        ChildrenLinks::Named(named) => named.iter().map(|n| n.cap.to_absolute(cap)).collect(),
+        ChildrenLinks::Legacy(legacy) => legacy.iter().map(|c| c.to_absolute(cap)).collect(),
+    }
 }
 
 /// Move the writing space rooted at `space` to a new writer owned by `parent`, in
@@ -942,7 +1033,8 @@ fn link_in_place_of(
     )?;
     let node = CryptreeNode::new(
         true,
-        node_bats_opt(old_cap.bat.as_ref(), mirror_bat)?,
+        // caps to a node from before BATs have none to read this with
+        node_bats_opt(old_cap.bat.as_ref().filter(|_| !old.bats.is_empty()), mirror_bat)?,
         PaddedCipherText::build(&old_cap.r_base_key, &from_base, BASE_BLOCK_PADDING_BLOCKSIZE)?,
         PaddedCipherText::build(&parent_key, &from_parent, META_DATA_PADDING_BLOCKSIZE)?,
         children_data.to_cbor(),

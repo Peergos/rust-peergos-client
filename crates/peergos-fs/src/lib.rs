@@ -16,6 +16,7 @@ pub mod email;
 pub mod feed;
 pub mod filewrapper;
 pub mod hashtree;
+mod identity;
 pub mod incoming;
 pub mod login;
 pub mod messaging;
@@ -2311,12 +2312,8 @@ fn node_bats(bat: &Bat, mirror_bat: Option<&BatId>) -> Result<Vec<CborObject>> {
 
 /// As [`node_bats`] but for an optional block BAT (continuation chunks / children).
 fn node_bats_opt(bat: Option<&Bat>, mirror_bat: Option<&BatId>) -> Result<Vec<CborObject>> {
-    let mut v: Vec<CborObject> =
-        bat.map(|b| BatId::inline(b).map(|id| id.to_cbor())).transpose()?.into_iter().collect();
-    if let Some(m) = mirror_bat {
-        v.push(m.to_cbor());
-    }
-    Ok(v)
+    // legacy caps have no BAT, so a mirror BAT alone would make the node unreadable with them
+    bat.map_or_else(|| Ok(Vec::new()), |b| node_bats(b, mirror_bat))
 }
 
 /// Write every chunk node for a file holding `content`, encrypting fragments and

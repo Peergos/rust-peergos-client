@@ -198,7 +198,21 @@ impl UserContext {
         mutable: Arc<dyn MutablePointers>,
     ) -> Result<UserContext> {
         let mut user = login(username, password, poster.as_ref(), store.clone(), mutable.as_ref(), mfa).await?;
-        if peergos_core::keys::hybrid_writers() {
+        // an SLH-DSA identity before the hybrid writers, so their move re-roots our caps at it
+        let mut rotation_failed = false;
+        if crate::identity::needs_rotation(&user) {
+            match crate::identity::rotate(&user, password, mfa, poster.as_ref(), &store, &mutable).await {
+                Ok(true) => user = login(username, password, poster.as_ref(), store.clone(), mutable.as_ref(), mfa).await?,
+                Ok(false) => {}
+                Err(e) => {
+                    log::warn!("Couldn't replace our identity, which the next login retries: {e}");
+                    rotation_failed = true;
+                }
+            }
+        }
+        // not from an identity whose replacement stopped part way: the chain may name the new one
+        // already, whose data wouldn't get what we wrote under the old one
+        if peergos_core::keys::hybrid_writers() && !rotation_failed {
             user = Self::move_to_hybrid_writers(user, password, mfa, &poster, &store, &mutable).await?;
         }
         Ok(UserContext { user: Some(user), link_caps: Vec::new(), link_mounts: Vec::new(), store, mutable, poster, cache: CryptreeCache::new() })
@@ -224,6 +238,7 @@ impl UserContext {
         // rotation to one comes first and our new writers name it. A started move is
         // finished regardless.
         if user.home().is_some_and(|h| h.writer.is_ed25519())
+            && !Self::owns_named_keys(&user, store, mutable).await?
             && user.authoriser.home_accepts_auth_keys(poster.as_ref()).await
         {
             log::info!("{UPGRADING_MESSAGE}");
@@ -247,6 +262,23 @@ impl UserContext {
             }
         }
         Ok(user)
+    }
+
+    /// Whether our identity owns named keys, as the peergos user's does the pki key. A
+    /// login doesn't replace such an identity, nor move its home.
+    async fn owns_named_keys(
+        user: &LoggedInUser,
+        store: &Arc<dyn ContentAddressedStorage>,
+        mutable: &Arc<dyn MutablePointers>,
+    ) -> Result<bool> {
+        let (_, wd) = crate::identity::writer_data(&user.identity, &user.identity, store, mutable.as_ref())
+            .await?
+            .ok_or_else(|| Error::Protocol("our identity has no data".into()))?;
+        let named = wd.get("named").is_some();
+        if named {
+            log::info!("Not moving {} to hybrid writers, as its identity owns named keys", user.username);
+        }
+        Ok(named)
     }
 
     fn sharing(&self, prefix: &str) -> Arc<crate::filewrapper::Sharing> {
@@ -798,7 +830,7 @@ impl UserContext {
         if Some(owner) == self.username() {
             return Ok(None);
         }
-        let friend = match crate::get_friends(user, self.store.clone(), self.mutable.as_ref())
+        let friend = match crate::social::get_current_friends(user, self.poster.as_ref(), self.store.clone(), self.mutable.as_ref())
             .await?
             .into_iter()
             .find(|e| e.owner_name == owner)
@@ -1750,10 +1782,17 @@ impl UserContext {
             .ok_or_else(|| Error::Protocol(format!("no parent for {path}")))?
             .capability()
             .clone();
+        let recipients = crate::social::sharing_dir_names(user, self.store.clone(), self.mutable.as_ref()).await?;
         for u in crate::get_shared_with(user, path, crate::Access::Read, self.store.clone(), self.mutable.as_ref()).await? {
+            if !recipients.contains(&u) {
+                continue;
+            }
             crate::share_read_access(user, path, &new_cap, &u, self.store.clone(), self.mutable.as_ref()).await?;
         }
         for u in crate::get_shared_with(user, path, crate::Access::Write, self.store.clone(), self.mutable.as_ref()).await? {
+            if !recipients.contains(&u) {
+                continue;
+            }
             crate::share_write_access(user, parent_path, &parent_cap, name, &u, self.store.clone(), self.mutable.as_ref()).await?;
         }
         // Re-sign each link keeping whatever membership it already has, so re-minting

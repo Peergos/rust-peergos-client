@@ -45,6 +45,14 @@ pub struct MockServer {
     /// for an older server can be tested.
     bulk_endpoints: Arc<AtomicBool>,
     auth_keys: Arc<AtomicBool>,
+    /// Whether `setLogin` takes a condition, which an older server ignores.
+    conditional_logins: Arc<AtomicBool>,
+    /// Whether signup takes an SLH-DSA identity, which an older server finds too big.
+    slhdsa_signups: Arc<AtomicBool>,
+    /// Whether a pointer can be looked up under an identity its owner has replaced.
+    serve_replaced: Arc<AtomicBool>,
+    /// Requests to fail: path → (how many to let through first, how many to fail).
+    failures: Arc<Mutex<HashMap<String, (usize, usize)>>>,
     /// Registered auth keys: (owner, key id) → (secret, expiry millis).
     registered_keys: Arc<Mutex<HashMap<(String, Vec<u8>), (Vec<u8>, i64)>>>,
     auth_key_registrations: Arc<std::sync::atomic::AtomicUsize>,
@@ -66,6 +74,47 @@ struct Account {
     chain: Vec<CborObject>,
 }
 
+fn link_owner(link: &CborObject) -> Result<PublicKeyHash> {
+    PublicKeyHash::from_cbor(link.get("owner").ok_or_else(|| Error::Protocol("claim chain missing owner".into()))?)
+}
+
+fn chain_owners(a: &Account) -> Vec<PublicKeyHash> {
+    let owners: Vec<_> = a.chain.iter().filter_map(|l| link_owner(l).ok()).collect();
+    if owners.is_empty() { vec![a.identity.clone()] } else { owners }
+}
+
+/// An identity's key, which its hash holds.
+fn inline_key(identity: &PublicKeyHash) -> Result<PublicSigningKey> {
+    PublicSigningKey::from_cbor(&CborObject::from_bytes(identity.target.get_hash())?)
+}
+
+/// Check a link's claim is to `username`, as `Claim.build` signs it.
+fn verify_claim(username: &str, owner: &PublicKeyHash, link: &CborObject) -> Result<()> {
+    let invalid = || Error::Http("status 400: Invalid username claim".into());
+    let claim = link.get("claim").and_then(|c| c.as_list()).filter(|c| c.len() == 4).ok_or_else(invalid)?;
+    let expiry = claim[1].as_string().ok_or_else(invalid)?;
+    let providers = claim[2].as_list().ok_or_else(invalid)?;
+    if claim[0].as_string() != Some(username) {
+        return Err(invalid());
+    }
+    let mut expected = Vec::new();
+    for s in [username, expiry] {
+        expected.extend_from_slice(&(s.chars().count() as u32).to_be_bytes());
+        expected.extend_from_slice(s.as_bytes());
+    }
+    expected.extend_from_slice(&(providers.len() as u32).to_be_bytes());
+    for p in providers {
+        let p = p.as_bytes().ok_or_else(invalid)?;
+        expected.extend_from_slice(&(p.len() as u32).to_be_bytes());
+        expected.extend_from_slice(p);
+    }
+    let signed = inline_key(owner)?.unsign_message(claim[3].as_bytes().ok_or_else(invalid)?, SigningDomain::UsernameClaim)?;
+    if signed != expected {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl Default for MockServer {
     fn default() -> Self {
         MockServer::new()
@@ -84,6 +133,10 @@ impl MockServer {
             server_id: build_cid(vec![7u8; 32], false).expect("server id"),
             bulk_endpoints: Arc::new(AtomicBool::new(true)),
             auth_keys: Arc::new(AtomicBool::new(true)),
+            conditional_logins: Arc::new(AtomicBool::new(true)),
+            slhdsa_signups: Arc::new(AtomicBool::new(true)),
+            serve_replaced: Arc::new(AtomicBool::new(true)),
+            failures: Arc::new(Mutex::new(HashMap::new())),
             registered_keys: Arc::new(Mutex::new(HashMap::new())),
             auth_key_registrations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             key_authed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -102,6 +155,72 @@ impl MockServer {
     /// identity's signatures does.
     pub fn set_auth_keys(&self, enabled: bool) {
         self.auth_keys.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Ignore the condition on a login write, as an older server does.
+    pub fn set_conditional_logins(&self, enabled: bool) {
+        self.conditional_logins.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Refuse an SLH-DSA identity's signup as too big, as an older server does.
+    pub fn set_slhdsa_signups(&self, enabled: bool) {
+        self.slhdsa_signups.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Find nothing under an identity its owner has replaced.
+    pub fn set_serve_replaced(&self, enabled: bool) {
+        self.serve_replaced.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Fail `count` requests to `path` after letting `skip` through, without acting on them.
+    pub fn fail_requests(&self, path: &str, skip: usize, count: usize) {
+        self.failures.lock().unwrap().insert(path.to_string(), (skip, count));
+    }
+
+    fn fails(&self, path: &str) -> bool {
+        match self.failures.lock().unwrap().get_mut(path) {
+            Some((skip, _)) if *skip > 0 => {
+                *skip -= 1;
+                false
+            }
+            Some((_, count)) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The identities `username`'s chain has named, the current one last.
+    pub fn identities(&self, username: &str) -> Vec<PublicKeyHash> {
+        self.accounts.lock().unwrap().get(username).map(chain_owners).unwrap_or_default()
+    }
+
+    /// The encrypted entry points stored for `username`.
+    pub fn stored_login(&self, username: &str) -> Option<CborObject> {
+        self.accounts.lock().unwrap().get(username).map(|a| a.login.clone())
+    }
+
+    /// Replace `username`'s entry points unconditionally, as an older client's write does.
+    pub fn store_login(&self, username: &str, login: CborObject) {
+        if let Some(a) = self.accounts.lock().unwrap().get_mut(username) {
+            a.login = login;
+        }
+    }
+
+    /// An account's storage outlives its identity: the first and current of `owner`'s.
+    fn owner_identities(&self, owner: &PublicKeyHash) -> (PublicKeyHash, PublicKeyHash) {
+        for a in self.accounts.lock().unwrap().values() {
+            let owners = chain_owners(a);
+            if owners.contains(owner) {
+                return (owners[0].clone(), a.identity.clone());
+            }
+        }
+        (owner.clone(), owner.clone())
+    }
+
+    fn pointer_key(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> (Vec<u8>, Vec<u8>) {
+        (pkh_key(&self.owner_identities(owner).0), pkh_key(writer))
     }
 
     /// Forget every registered auth key, as a server that dropped them does.
@@ -204,6 +323,9 @@ impl MockServer {
         let (path, query) = split_url(url);
         let path = path.strip_prefix('/').unwrap_or(path);
         self.requests.lock().unwrap().push(path.to_string());
+        if self.fails(path) {
+            return Err(Error::Http(format!("status 500: {path} failed")));
+        }
 
         // Storage endpoints (api/v0/…).
         if let Some(rest) = path.strip_prefix(API_PREFIX) {
@@ -240,14 +362,14 @@ impl MockServer {
         match rest {
             "followRequest" => {
                 // Append the (blinded) blob to the recipient's inbox.
-                let owner = pkh_key(&q.pkh("owner")?);
+                let owner = pkh_key(&self.owner_identities(&q.pkh("owner")?).0);
                 self.follow_requests.lock().unwrap().entry(owner).or_default().push(body);
                 Ok(vec![1])
             }
             "getFollowRequests" => {
                 // Response: [4-byte BE length][cbor list of blobs].
                 self.check_auth(&q.pkh("owner")?, "peergos/v0/social/getFollowRequests", q, &body)?;
-                let owner = pkh_key(&q.pkh("owner")?);
+                let owner = pkh_key(&self.owner_identities(&q.pkh("owner")?).0);
                 let map = self.follow_requests.lock().unwrap();
                 // Each stored blob is a serialized blind-request cbor object.
                 let items: Vec<CborObject> = map
@@ -261,12 +383,10 @@ impl MockServer {
             }
             "removeFollowRequest" => {
                 // body = identity.sign(blob); remove the matching blob.
-                let owner = pkh_key(&q.pkh("owner")?);
-                if body.len() >= 64 {
-                    let blob = &body[64..];
-                    if let Some(queue) = self.follow_requests.lock().unwrap().get_mut(&owner) {
-                        queue.retain(|b| b.as_slice() != blob);
-                    }
+                let (first, current) = self.owner_identities(&q.pkh("owner")?);
+                let blob = inline_key(&current)?.unsign_message(&body, SigningDomain::FollowRequestRemoval)?;
+                if let Some(queue) = self.follow_requests.lock().unwrap().get_mut(&pkh_key(&first)) {
+                    queue.retain(|b| *b != blob);
                 }
                 Ok(vec![1])
             }
@@ -318,7 +438,7 @@ impl MockServer {
     /// client's delete path repoints away from removed blocks, this reproduces the
     /// "delete returns usage to exactly the prior value" property without a real GC.
     async fn reachable_usage(&self, owner: &PublicKeyHash) -> Result<u64> {
-        let owner_key = pkh_key(owner);
+        let owner_key = pkh_key(&self.owner_identities(owner).0);
         let mut stack: Vec<Cid> = Vec::new();
         {
             let map = self.pointers.lock().unwrap();
@@ -376,11 +496,24 @@ impl MockServer {
                         .get("owner")
                         .ok_or_else(|| Error::Protocol("claim chain missing owner".into()))?,
                 )?;
+                if !self.slhdsa_signups.load(Ordering::SeqCst) && identity.is_identity() && !identity.is_ed25519() {
+                    return Err(Error::Http("status 400: Serialized byte[] too big".into()));
+                }
                 self.apply_oplog(&identity, &username, &oplog).await?;
                 if let Some(a) = self.accounts.lock().unwrap().get_mut(&username) {
                     a.chain = vec![CborObject::from_bytes(&chain)?];
                 }
                 Ok(vec![1]) // readBoolean = success
+            }
+            "updateChain" => {
+                // body = serialize(username) bytes(chain) bytes(proof) serialize(token)
+                let mut r = Reader::new(&body);
+                let username = r.string()?;
+                let CborObject::List(chain) = CborObject::from_bytes(&r.bytes()?)? else {
+                    return Err(Error::Http("status 400: Invalid chain".into()));
+                };
+                self.change_identity(&username, chain)?;
+                Ok(vec![1])
             }
             "getChain" => {
                 let username = Reader::new(&body).string()?;
@@ -403,6 +536,29 @@ impl MockServer {
             }
             other => Err(Error::Http(format!("status 404: mock core has no route for {other}"))),
         }
+    }
+
+    /// Replace an account's identity, if `update` is signed over by the one its chain names.
+    fn change_identity(&self, username: &str, update: Vec<CborObject>) -> Result<()> {
+        let invalid = |msg: &str| Error::Http(format!("status 400: Invalid chain: {msg}"));
+        let [old, new] = update.as_slice() else { return Err(invalid("expected two links")) };
+        let (old_id, new_id) = (link_owner(old)?, link_owner(new)?);
+        verify_claim(username, &old_id, old)?;
+        verify_claim(username, &new_id, new)?;
+        let change = old.get("keychange").and_then(|c| c.as_bytes()).ok_or_else(|| invalid("no key change"))?;
+        let signed = inline_key(&old_id)?.unsign_message(change, SigningDomain::KeyChange)?;
+        if signed != new_id.to_cbor().to_bytes() {
+            return Err(invalid("the key change is for another key"));
+        }
+        let mut accounts = self.accounts.lock().unwrap();
+        let account = accounts.get_mut(username).ok_or_else(|| invalid("no such user"))?;
+        if account.identity != old_id {
+            return Err(invalid("not from the current identity"));
+        }
+        account.chain.pop();
+        account.chain.extend(update);
+        account.identity = new_id;
+        Ok(())
     }
 
     /// Apply a signup OpLog: store its block writes, apply its pointer writes (owned
@@ -454,13 +610,14 @@ impl MockServer {
             "setLogin" => {
                 // body = LoginData `{u: username, e: UserStaticData, r: login_pub}`, wrapped
                 // as `{a: auth, b: body}` when the auth was too big for the url.
-                let body = match q.get("auth") {
-                    Some(_) => body,
-                    None => CborObject::from_bytes(&body)?
-                        .get("b")
-                        .and_then(|b| b.as_bytes())
-                        .map(|b| b.to_vec())
-                        .ok_or_else(|| Error::Http("status 400: setLogin without auth".into()))?,
+                let no_auth = || Error::Http("status 400: setLogin without auth".into());
+                let (auth, body) = match q.get("auth") {
+                    Some(h) => (peergos_multiformats::bases::base16_decode(h).map_err(|_| no_auth())?, body),
+                    None => {
+                        let wrapped = CborObject::from_bytes(&body)?;
+                        let field = |k: &str| wrapped.get(k).and_then(|b| b.as_bytes()).map(|b| b.to_vec()).ok_or_else(no_auth);
+                        (field("a")?, field("b")?)
+                    }
                 };
                 let data = CborObject::from_bytes(&body)?;
                 let username = data.get("u").and_then(|c| c.as_string()).unwrap_or_default().to_string();
@@ -468,6 +625,14 @@ impl MockServer {
                 let mut accounts = self.accounts.lock().unwrap();
                 match accounts.get_mut(&username) {
                     Some(a) => {
+                        let signed = [auth, body].concat();
+                        if inline_key(&a.identity)?.unsign_message(&signed, SigningDomain::Login).is_err() {
+                            return Err(Error::Http("status 400: Invalid login data signature".into()));
+                        }
+                        let expected = data.get("x").filter(|_| self.conditional_logins.load(Ordering::SeqCst));
+                        if expected.is_some_and(|x| *x != a.login) {
+                            return Ok(vec![0]);
+                        }
                         a.login = new_static;
                         Ok(vec![1])
                     }
@@ -483,7 +648,11 @@ impl MockServer {
     async fn handle_mutable(&self, rest: &str, q: &Query, body: Vec<u8>) -> Result<Vec<u8>> {
         match rest {
             "getPointer" => {
-                let key = (pkh_key(&q.pkh("owner")?), pkh_key(&q.pkh("writer")?));
+                let owner = q.pkh("owner")?;
+                if !self.serve_replaced.load(Ordering::SeqCst) && self.owner_identities(&owner).1 != owner {
+                    return Ok(Vec::new());
+                }
+                let key = self.pointer_key(&owner, &q.pkh("writer")?);
                 Ok(self.pointers.lock().unwrap().get(&key).cloned().unwrap_or_default())
             }
             "setPointer" => {
@@ -525,13 +694,17 @@ impl MockServer {
     /// lists the writers it owns). A writer removed from that tree by
     /// `deAuthoriseSigner` is rejected.
     async fn is_authorized(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> Result<bool> {
+        // a replaced identity can write nothing: whoever breaks its key could sign as it
+        let (_, owner) = self.owner_identities(owner);
+        let owner = &owner;
         let target = pkh_key(writer);
         if pkh_key(owner) == target {
             return Ok(true);
         }
         // Only enforce for real accounts (the identity has its own WriterData set up
         // at signup); raw pointer tests without an owned tree are left unrestricted.
-        let owner_registered = self.pointers.lock().unwrap().contains_key(&(pkh_key(owner), pkh_key(owner)));
+        let registered = self.pointer_key(owner, owner);
+        let owner_registered = self.pointers.lock().unwrap().contains_key(&registered);
         if !owner_registered {
             return Ok(true);
         }
@@ -555,8 +728,9 @@ impl MockServer {
     /// champ, each `reverse(writer.to_cbor())`).
     async fn owned_writers(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> Result<Vec<PublicKeyHash>> {
         let wd_cid = {
+            let key = self.pointer_key(owner, writer);
             let map = self.pointers.lock().unwrap();
-            map.get(&(pkh_key(owner), pkh_key(writer)))
+            map.get(&key)
                 .and_then(|p| parse_pointer_update(writer, p).ok())
                 .and_then(|u| u.updated)
         };
@@ -641,7 +815,7 @@ impl MockServer {
     /// it was accepted (a rejected CAS drives the client's 3-way merge path).
     fn apply_cas(&self, owner: &PublicKeyHash, writer: &PublicKeyHash, signed: Vec<u8>) -> Result<bool> {
         let new = parse_pointer_update(writer, &signed)?;
-        let key = (pkh_key(owner), pkh_key(writer));
+        let key = self.pointer_key(owner, writer);
         let mut map = self.pointers.lock().unwrap();
         let current_target = match map.get(&key) {
             Some(p) => parse_pointer_update(writer, p)?.updated,
@@ -670,9 +844,12 @@ impl MockServer {
                     .get("label")
                     .and_then(|s| s.parse().ok())
                     .ok_or_else(|| Error::Protocol("bad link label".into()))?;
+                // a link is served from the current identity
+                let owner = self.owner_identities(&owner).1;
                 let wd_cid = {
+                    let key = self.pointer_key(&owner, &owner);
                     let map = self.pointers.lock().unwrap();
-                    map.get(&(pkh_key(&owner), pkh_key(&owner)))
+                    map.get(&key)
                         .and_then(|p| parse_pointer_update(&owner, p).ok())
                         .and_then(|u| u.updated)
                 }
@@ -935,7 +1112,8 @@ impl MockServer {
     }
 
     fn current_pointer(&self, owner: &PublicKeyHash, writer: &PublicKeyHash) -> Result<PointerUpdate> {
-        match self.pointers.lock().unwrap().get(&(pkh_key(owner), pkh_key(writer))) {
+        let key = self.pointer_key(owner, writer);
+        match self.pointers.lock().unwrap().get(&key) {
             Some(p) => parse_pointer_update(writer, p),
             None => Ok(PointerUpdate::empty()),
         }
